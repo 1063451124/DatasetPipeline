@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "schema-probe"
+version = "2.3.5"
+description = "CSV and Parquet source observations and evidence"
+requires-python = ">=3.10"
+dependencies = ["duckdb>=1.2.0,<3"]
+
+[project.optional-dependencies]
+notebook = ["ipywidgets>=8.1,<9"]
+
+[tool.setuptools]
+packages = ["schema_probe"]
