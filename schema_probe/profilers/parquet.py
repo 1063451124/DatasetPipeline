@@ -1,0 +1,235 @@
+"""Native Parquet partition profiling."""
+from datetime import date, datetime, time
+from decimal import Decimal
+import math
+from uuid import uuid4
+from time import perf_counter
+
+import duckdb
+
+from schema_probe.models import FieldObservation, NestedObservation, NumericEnvelope, PartitionSummary
+from schema_probe.profilers.common import evidence, ident, validate_args
+from schema_probe.profilers.csv import _profile_fields
+from schema_probe.profilers.nested import observe_json
+
+
+def _logical(dtype) -> str:
+    mapping = {
+        "tinyint": "int8", "smallint": "int16", "integer": "int32", "bigint": "int64",
+        "hugeint": "int128", "utinyint": "uint8", "usmallint": "uint16",
+        "uinteger": "uint32", "ubigint": "uint64", "uhugeint": "uint128",
+        "float": "float32", "double": "float64", "boolean": "boolean", "varchar": "string",
+    }
+    if dtype.id in {"list", "array"}:
+        return f"array<{_logical(dtype.children[0][1])}>"
+    if dtype.id == "struct":
+        return "object<" + ",".join(f"{key}:{_logical(child)}" for key, child in dtype.children) + ">"
+    if dtype.id == "map":
+        return f"map<{_logical(dtype.children[0][1])},{_logical(dtype.children[1][1])}>"
+    return mapping.get(dtype.id, str(dtype).lower())
+
+
+def _kind(dtype) -> str:
+    if dtype.id in {"tinyint", "smallint", "integer", "bigint", "hugeint", "utinyint",
+                    "usmallint", "uinteger", "ubigint", "uhugeint"}:
+        return "integer"
+    if dtype.id == "decimal":
+        return "decimal"
+    if dtype.id in {"float", "double"}:
+        return "float"
+    if dtype.id in {"list", "array"}:
+        return "json_array"
+    if dtype.id == "struct":
+        return "json_object"
+    if dtype.id == "map":
+        return "map"
+    if dtype.id == "boolean":
+        return "boolean"
+    if str(dtype).upper() == "JSON":
+        return "json"
+    if dtype.id == "varchar":
+        return "text"
+    return "typed"
+
+
+def _scalar(connection, relation: str, column: str, dtype, partition_id: str, limit: int) -> FieldObservation:
+    name = ident(column)
+    kind = _kind(dtype)
+    finite = f" AND isfinite({name})" if kind == "float" else ""
+    row = connection.execute(
+        f"SELECT count(*), count({name}), min({name}) FILTER (WHERE {name} IS NOT NULL{finite}), "
+        f"max({name}) FILTER (WHERE {name} IS NOT NULL{finite}) FROM {relation}"
+    ).fetchone()
+    rows, present, low, high = row
+    counts = {kind: present} if present else {}
+    if rows - present:
+        counts["strong_null_marker"] = rows - present
+    obs = FieldObservation(type_counts=counts, numeric=NumericEnvelope(), nested=NestedObservation(),
+                           native={"type": str(dtype), "kind": kind, "logical_type": _logical(dtype),
+                                   "minimum": None, "maximum": None})
+    if kind in {"integer", "decimal", "float", "typed"}:
+        for label, value in (("native_min", low), ("native_max", high)):
+            if value is not None:
+                metric = str(value) if isinstance(value, (Decimal, date, datetime, time)) else value
+                obs.evidence.append(evidence(value, kind, partition_id, label, metric, limit, native=True))
+    if kind == "float":
+        nonfinite = connection.execute(
+            f"SELECT count(*) FROM {relation} WHERE {name} IS NOT NULL AND NOT isfinite({name})"
+        ).fetchone()[0]
+        if nonfinite:
+            obs.risk_counts["nonfinite_float"] = nonfinite
+            value = connection.execute(
+                f"SELECT {name} FROM {relation} WHERE {name} IS NOT NULL "
+                f"AND NOT isfinite({name}) LIMIT 1"
+            ).fetchone()[0]
+            item = evidence(value, kind, partition_id, "nonfinite_float", None, limit, native=True)
+            item.severity = "observation"
+            obs.evidence.append(item)
+    if kind in {"json_object", "map"} and present:
+        raw = connection.execute(f"SELECT to_json({name}) FROM {relation} WHERE {name} IS NOT NULL LIMIT 1").fetchone()[0]
+        obs.nested = observe_json(raw)
+    if kind == "boolean":
+        obs.bool_true_count = connection.execute(f"SELECT count(*) FROM {relation} WHERE {name}").fetchone()[0]
+        obs.bool_false_count = present - obs.bool_true_count
+    if kind in {"integer", "decimal"}:
+        obs.numeric, numeric_evidence = _numeric(connection, relation, name, kind, partition_id, limit)
+        obs.evidence.extend(numeric_evidence)
+    return obs
+
+
+def _numeric(connection, relation: str, name: str, kind: str,
+             partition_id: str, limit: int) -> tuple[NumericEnvelope, list]:
+    query = f"""
+        WITH tokens AS (
+            SELECT {name} AS value, ltrim(CAST({name} AS VARCHAR), '-') AS digits
+            FROM {relation} WHERE {name} IS NOT NULL
+        ), metrics AS (
+            SELECT value,
+                   length(ltrim(split_part(digits, '.', 1), '0')) AS integer_digits,
+                   length(rtrim(split_part(digits, '.', 2), '0')) AS fraction_digits,
+                   length(ltrim(replace(digits, '.', ''), '0')) AS significant_digits,
+                   length(split_part(digits, '.', 2)) AS raw_fraction_digits
+            FROM tokens
+        )
+        SELECT count(*), min(try_cast(value AS HUGEINT)), max(try_cast(value AS HUGEINT)),
+               max(integer_digits), max(fraction_digits),
+               count(*) FILTER (WHERE value = 0), count(*) FILTER (WHERE value = 1),
+               count(*) FILTER (WHERE try_cast(value AS HUGEINT) IS NULL),
+               arg_max(value, integer_digits), arg_max(value, fraction_digits),
+               max(significant_digits), max(raw_fraction_digits),
+               min(try_cast(value AS DOUBLE)) FILTER (WHERE isfinite(try_cast(value AS DOUBLE))),
+               max(try_cast(value AS DOUBLE)) FILTER (WHERE isfinite(try_cast(value AS DOUBLE)))
+        FROM metrics
+    """
+    (count, low, high, left, right, zeros, ones, overflow, left_value, right_value,
+     significant, fraction, approximate_min, approximate_max) = connection.execute(query).fetchone()
+    numeric = NumericEnvelope(
+        observed_numeric=count, integer_min128=low if kind == "integer" else None,
+        integer_max128=high if kind == "integer" else None,
+        int128_overflow_count=overflow if kind == "integer" else 0,
+        exact_integer_digits_max=left, exact_fraction_digits_max=right,
+        significant_digits_max=significant, fraction_digits_max=fraction,
+        numeric_min_approx=approximate_min, numeric_max_approx=approximate_max,
+        binary_zero_count=zeros if kind == "integer" else 0,
+        binary_one_count=ones if kind == "integer" else 0,
+        other_integer_count=count - zeros - ones if kind == "integer" else 0,
+    )
+    cells = []
+    for label, value, metric in (("exact_integer_digits_max", left_value, left),
+                                  ("exact_fraction_digits_max", right_value, right)):
+        if value is not None:
+            cells.append(evidence(value, kind, partition_id, label, metric, limit, native=True))
+    return numeric, cells
+
+
+def _array(connection, relation: str, column: str, dtype, partition_id: str, limit: int) -> FieldObservation:
+    name = ident(column)
+    rows, count, empty, lengths, low, high = connection.execute(f"""
+        SELECT count(*), count({name}), count(*) FILTER (WHERE len({name}) = 0),
+               coalesce(sum(len({name})), 0), min(len({name})), max(len({name})) FROM {relation}
+    """).fetchone()
+    counts = {"json_array": count} if count else {}
+    if rows - count:
+        counts["strong_null_marker"] = rows - count
+    nested = NestedObservation(array_count=count, array_empty_count=empty, array_length_sum=lengths,
+                               array_length_min=low, array_length_max=high)
+    result = FieldObservation(type_counts=counts, numeric=NumericEnvelope(), nested=nested,
+                              native={"type": str(dtype), "kind": "array", "logical_type": _logical(dtype),
+                                      "minimum": None, "maximum": None})
+    element_type = dtype.children[0][1]
+    if count:
+        raw = connection.execute(f"SELECT to_json({name}) FROM {relation} WHERE {name} IS NOT NULL LIMIT 1").fetchone()[0]
+        observe_json(raw, result.nested)
+    if _kind(element_type) == "integer":
+        _integer_array(connection, relation, name, result, partition_id, limit)
+    for selector, length in (("min", low), ("max", high)):
+        if length is not None:
+            value = connection.execute(
+                f"SELECT {name} FROM {relation} WHERE len({name}) = ? LIMIT 1", [length]
+            ).fetchone()[0]
+            result.evidence.append(evidence(value, "json_array", partition_id, f"array_length_{selector}",
+                                            length, limit, native=True))
+    return result
+
+
+
+def _integer_array(connection, relation: str, name: str, result: FieldObservation,
+                   partition_id: str, limit: int) -> None:
+    low, high, measured, min_witness, max_witness = connection.execute(f"""
+        SELECT min(list_min({name})), max(list_max({name})),
+               count(*) FILTER (WHERE list_min({name}) IS NOT NULL),
+               arg_min({name}, list_min({name})), arg_max({name}, list_max({name}))
+        FROM {relation}
+    """).fetchone()
+    if measured:
+        width = next((bits for bits in (8, 16, 32, 64, 128)
+                      if -(1 << (bits - 1)) <= low <= high < (1 << (bits - 1))), 129)
+        low_width = next((bits for bits in (8, 16, 32, 64, 128)
+                          if -(1 << (bits - 1)) <= low < (1 << (bits - 1))), 129)
+        witness = min_witness if low_width == width else max_witness
+        result.nested.arrays_with_integers = measured
+        result.nested.max_array_width = width
+        result.evidence.append(evidence(witness, "json_array", partition_id,
+                                        "array_integer_width", width, limit, native=True))
+
+
+def profile_parquet_partition(connection, relation: str, columns: list[str], partition_id: str,
+                              *, sample_percent: float | None = None,
+                              evidence_max_chars: int = 512) -> PartitionSummary:
+    validate_args(sample_percent, evidence_max_chars)
+    temporary = f"probe_parquet_{uuid4().hex}"
+    timings = {"sample_materialize": 0.0, "scalar_profile": 0.0, "array_profile": 0.0, "text_profile": 0.0}
+    if sample_percent is not None:
+        started = perf_counter()
+        connection.execute(f'CREATE TEMP TABLE "{temporary}" AS SELECT * FROM {relation} '
+                           f'USING SAMPLE {float(sample_percent)} PERCENT (bernoulli)')
+        relation = f'"{temporary}"'
+        timings["sample_materialize"] = perf_counter() - started
+    try:
+        described = connection.execute(f"DESCRIBE SELECT * FROM {relation}").fetchall()
+        types = {row[0]: duckdb.sqltype(row[1]) for row in described}
+        rows = connection.execute(f"SELECT count(*) FROM {relation}").fetchone()[0]
+        fields = {}
+        for name in columns:
+            dtype = types[name]
+            kind = _kind(dtype)
+            started = perf_counter()
+            if kind in {"text", "json"}:
+                _, text = _profile_fields(connection, relation, [name], partition_id, evidence_max_chars)
+                fields[name] = text[name]
+                for item in fields[name].evidence:
+                    item.representation = "native_value_as_text"
+                fields[name].native = {"type": str(dtype), "kind": kind, "logical_type": _logical(dtype),
+                                       "minimum": None, "maximum": None}
+                timings["text_profile"] += perf_counter() - started
+            elif kind == "json_array":
+                fields[name] = _array(connection, relation, name, dtype, partition_id, evidence_max_chars)
+                timings["array_profile"] += perf_counter() - started
+            else:
+                fields[name] = _scalar(connection, relation, name, dtype, partition_id, evidence_max_chars)
+                timings["scalar_profile"] += perf_counter() - started
+        return PartitionSummary(partition_id, rows, fields, stages_seconds=timings,
+                                type_counts={n: f.type_counts for n, f in fields.items()})
+    finally:
+        if sample_percent is not None:
+            connection.execute(f'DROP TABLE "{temporary}"')
