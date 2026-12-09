@@ -3,6 +3,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 import math
 from uuid import uuid4
+from time import perf_counter
 
 import duckdb
 
@@ -197,10 +198,13 @@ def profile_parquet_partition(connection, relation: str, columns: list[str], par
                               evidence_max_chars: int = 512) -> PartitionSummary:
     validate_args(sample_percent, evidence_max_chars)
     temporary = f"probe_parquet_{uuid4().hex}"
+    timings = {"sample_materialize": 0.0, "scalar_profile": 0.0, "array_profile": 0.0, "text_profile": 0.0}
     if sample_percent is not None:
+        started = perf_counter()
         connection.execute(f'CREATE TEMP TABLE "{temporary}" AS SELECT * FROM {relation} '
                            f'USING SAMPLE {float(sample_percent)} PERCENT (bernoulli)')
         relation = f'"{temporary}"'
+        timings["sample_materialize"] = perf_counter() - started
     try:
         described = connection.execute(f"DESCRIBE SELECT * FROM {relation}").fetchall()
         types = {row[0]: duckdb.sqltype(row[1]) for row in described}
@@ -209,6 +213,7 @@ def profile_parquet_partition(connection, relation: str, columns: list[str], par
         for name in columns:
             dtype = types[name]
             kind = _kind(dtype)
+            started = perf_counter()
             if kind in {"text", "json"}:
                 _, text = _profile_fields(connection, relation, [name], partition_id, evidence_max_chars)
                 fields[name] = text[name]
@@ -216,11 +221,15 @@ def profile_parquet_partition(connection, relation: str, columns: list[str], par
                     item.representation = "native_value_as_text"
                 fields[name].native = {"type": str(dtype), "kind": kind, "logical_type": _logical(dtype),
                                        "minimum": None, "maximum": None}
+                timings["text_profile"] += perf_counter() - started
             elif kind == "json_array":
                 fields[name] = _array(connection, relation, name, dtype, partition_id, evidence_max_chars)
+                timings["array_profile"] += perf_counter() - started
             else:
                 fields[name] = _scalar(connection, relation, name, dtype, partition_id, evidence_max_chars)
-        return PartitionSummary(partition_id, rows, fields, type_counts={n: f.type_counts for n, f in fields.items()})
+                timings["scalar_profile"] += perf_counter() - started
+        return PartitionSummary(partition_id, rows, fields, stages_seconds=timings,
+                                type_counts={n: f.type_counts for n, f in fields.items()})
     finally:
         if sample_percent is not None:
             connection.execute(f'DROP TABLE "{temporary}"')

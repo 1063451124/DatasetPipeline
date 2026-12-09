@@ -4,14 +4,10 @@ ARRAY_PATTERN = r'\[\s*(?:(?:null|-?(?:0|[1-9][0-9]*))(?:\s*,\s*(?:null|-?(?:0|[
 
 def array_width_sql() -> str:
     elems = "CAST(v::JSON AS VARCHAR[])"
-    import duckdb
-
-    version = tuple(int(part) for part in duckdb.__version__.split(".")[:2])
-    prefix = "x -> " if version < (1, 3) else "lambda x: "
-    numbers = f"list_transform({elems}, {prefix}try_cast(x AS HUGEINT))"
+    numbers = f"list_transform({elems}, lambda x: try_cast(x AS HUGEINT))"
     overflow = (
-        f"list_bool_or(list_transform({elems}, {prefix}"
-        "x IS NOT NULL AND try_cast(x AS HUGEINT) IS NULL))"
+        f"list_bool_or(list_transform({elems}, "
+        "lambda x: x IS NOT NULL AND try_cast(x AS HUGEINT) IS NULL))"
     )
     low, high = f"list_min({numbers})", f"list_max({numbers})"
     checks = []

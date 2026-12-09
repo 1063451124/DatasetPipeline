@@ -135,7 +135,11 @@ class DuckDBCatalog:
 
         for attempt in range(10):
             try:
-                with duckdb.connect(self._path, read_only=not write) as connection:
+                with duckdb.connect(":memory:") as connection:
+                    escaped = self._path.replace("'", "''")
+                    mode = "" if write else " (READ_ONLY)"
+                    connection.execute(f"ATTACH '{escaped}' AS catalog_db{mode}")
+                    connection.execute("USE catalog_db")
                     return operation(connection)
             except duckdb.IOException as error:
                 if "lock" not in str(error).lower() or attempt == 9:

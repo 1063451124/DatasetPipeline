@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import platform
+from time import perf_counter
 from pathlib import Path
 import tempfile
 import sys
@@ -145,24 +147,54 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
               run_dir: str | Path | None = None, sniff_rows: int = 20480, threads: int = 1) -> dict:
     if mode not in {"full", "sample"} or (mode == "sample" and id_inputs):
         raise ValueError("Invalid mode or ID check requested for a sample")
+    started_perf = perf_counter()
+    started_at = _now()
+    timings = {"prepare_files": 0.0, "fingerprint": 0.0, "partitions": 0.0,
+               "id_check": 0.0, "merge_and_validate": 0.0, "register_dataset": 0.0}
     root = Path(output_root).expanduser().resolve()
+    store = open_catalog(catalog)
+    if not catalog.startswith(("postgres://", "postgresql://")):
+        store = _LockedCatalog(store, catalog)
+    store.ensure_schema()
+    started = perf_counter()
+    inputs = prepare_files(resolve_files(selection), sniff_rows=sniff_rows, threads=threads)
+    timings["prepare_files"] = perf_counter() - started
+    started = perf_counter()
+    inputs, snapshot_id = _identity(inputs, store, trusted_content_ids)
+    content_id = content_fingerprint(inputs.snapshots)
+    params_id = _fingerprint({
+        "mode": mode, "sample_percent": sample_percent if mode == "sample" else None,
+        "evidence_max_chars": evidence_max_chars, "id_inputs": id_inputs or [],
+        "engine_version": ENGINE_VERSION, "duckdb_version": duckdb.__version__,
+        "parsers": [asdict(parser) for parser in inputs.parsers],
+    })
+    timings["fingerprint"] = perf_counter() - started
+    binding = [{"partition_id": item.partition_id, "path": item.path} for item in inputs.snapshots]
+    if run_dir is None and not force_rescan:
+        previous = store.find_latest_observation(content_id, params_id)
+        if previous is not None:
+            report = ProbeReport.from_dict(previous.report_json)
+            errors = validate_report(report)
+            if errors:
+                raise ValueError("; ".join(errors))
+            path = Path(previous.report_path)
+            if path.is_file():
+                return {"report_path": str(path), "observation_id": report.observation_id,
+                        "source_id": report.source_id, "reused": True, "input_binding": binding,
+                        "publish_seconds": 0.0, "total_seconds": perf_counter() - started_perf}
+            restore_started = perf_counter()
+            run = root / ("run-" + uuid4().hex)
+            run.mkdir(parents=True, exist_ok=True)
+            path = run / "probe_report.json"
+            _atomic_json(run / "inputs.json", {"content_fingerprint": content_id, "params_fingerprint": params_id})
+            _atomic_json(path, report.to_dict())
+            return {"report_path": str(path), "observation_id": report.observation_id,
+                    "source_id": report.source_id, "reused": True, "input_binding": binding,
+                    "publish_seconds": perf_counter() - restore_started,
+                    "total_seconds": perf_counter() - started_perf}
     run = Path(run_dir).expanduser().resolve() if run_dir else root / ("run-" + uuid4().hex)
     run.mkdir(parents=True, exist_ok=True)
     with FileLock(str(run / ".scan.lock"), timeout=0):
-        store = open_catalog(catalog)
-        if not catalog.startswith(("postgres://", "postgresql://")):
-            store = _LockedCatalog(store, catalog)
-        store.ensure_schema()
-        inputs = prepare_files(resolve_files(selection), sniff_rows=sniff_rows, threads=threads)
-        inputs, snapshot_id = _identity(inputs, store, trusted_content_ids)
-        content_id = content_fingerprint(inputs.snapshots)
-        params_id = _fingerprint({
-            "mode": mode, "sample_percent": sample_percent if mode == "sample" else None,
-            "evidence_max_chars": evidence_max_chars, "id_inputs": id_inputs or [],
-            "engine_version": ENGINE_VERSION, "duckdb_version": duckdb.__version__,
-            "parsers": [asdict(parser) for parser in inputs.parsers],
-        })
-        binding = [{"partition_id": item.partition_id, "path": item.path} for item in inputs.snapshots]
         marker = run / "inputs.json"
         signature = {"content_fingerprint": content_id, "params_fingerprint": params_id}
         if marker.exists() and json.loads(marker.read_text()) != signature:
@@ -170,30 +202,22 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
         _atomic_json(marker, signature)
         report_path = run / "probe_report.json"
         if report_path.exists():
+            publish_started = perf_counter()
             report = _resume_published(report_path, store, content_id, params_id)
             return {"report_path": str(report_path), "observation_id": report.observation_id,
-                    "source_id": report.source_id, "reused": False, "input_binding": binding}
-        if not force_rescan:
-            previous = store.find_latest_observation(content_id, params_id)
-            if previous is not None:
-                report = ProbeReport.from_dict(previous.report_json)
-                errors = validate_report(report)
-                if errors:
-                    raise ValueError("; ".join(errors))
-                path = Path(previous.report_path)
-                if not path.is_file():
-                    path = report_path
-                    _atomic_json(path, report.to_dict())
-                return {"report_path": str(path), "observation_id": report.observation_id,
-                        "source_id": report.source_id, "reused": True, "input_binding": binding}
+                    "source_id": report.source_id, "reused": False, "input_binding": binding,
+                    "publish_seconds": perf_counter() - publish_started,
+                    "total_seconds": perf_counter() - started_perf}
         return _execute(inputs, store, run, dataset_name, mode, sample_percent, evidence_max_chars,
-                        id_inputs or [], threads, snapshot_id, content_id, params_id, binding)
+                        id_inputs or [], threads, snapshot_id, content_id, params_id, binding,
+                        sniff_rows, started_perf, started_at, timings)
 
 
 def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
-             snapshot_id, content_id, params_id, binding):
-    started = _now()
+             snapshot_id, content_id, params_id, binding, sniff_rows, started_perf, started_at, timings):
+    started = started_at
     partitions = []
+    stage_started = perf_counter()
     with duckdb.connect(config={"threads": threads}) as connection:
         for index, snapshot in enumerate(inputs.snapshots):
             path = run / f"{snapshot.partition_id}.json"
@@ -207,9 +231,13 @@ def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
                 _atomic_json(path, asdict(part))
                 print(f"FINISH {snapshot.partition_id} rows={part.rows_profiled}", file=sys.stderr, flush=True)
             partitions.append(part)
+        timings["partitions"] = perf_counter() - stage_started
+        stage_started = perf_counter()
         duplicates = check_duplicates(connection, inputs, id_inputs, mode=mode,
                                       evidence_max_chars=limit) if id_inputs else None
+        timings["id_check"] = perf_counter() - stage_started
     verify_file_snapshots(inputs.snapshots)
+    stage_started = perf_counter()
     sources = [SourceFile(s.partition_id, s.path, s.size_bytes, s.mtime_ns,
                           "sha256:" + s.content_identity, asdict(parser))
                for s, parser in zip(inputs.snapshots, inputs.parsers, strict=True)]
@@ -217,16 +245,27 @@ def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
                     sample_percent=percent if mode == "sample" else None, evidence_max_chars=limit,
                     inclusion_probability=percent / 100 if mode == "sample" else 1.0, threads=threads,
                     started_at=started.isoformat(), finished_at=_now().isoformat(),
+                    python_version=platform.python_version(), sniff_rows=sniff_rows,
+                    stages_seconds=timings,
                     source_format="parquet" if inputs.parsers[0].format == "parquet" else None)
     report = ProbeReport(str(uuid4()), name, [], sources, list(inputs.columns), scan, partitions,
                          merge_partitions(partitions), None, id_duplicate_check=duplicates)
     errors = validate_report(report)
     if errors:
         raise ValueError("; ".join(errors))
-    canonical = store.register_dataset(_source(inputs, name, snapshot_id, content_id))
+    timings["merge_and_validate"] = perf_counter() - stage_started
+    source = _source(inputs, name, snapshot_id, content_id)
+    stage_started = perf_counter()
+    canonical = store.register_dataset(source)
+    timings["register_dataset"] = perf_counter() - stage_started
     report.source_id = canonical.source_id
     path = run / "probe_report.json"
+    report.scan.attempt_seconds = perf_counter() - started_perf
+    report.scan.finished_at = _now().isoformat()
     _atomic_json(path, report.to_dict())
     _save_observation(store, _observation(report, content_id, params_id, path), content_id)
+    publish_seconds = perf_counter() - stage_started
+    total_seconds = perf_counter() - started_perf
     return {"report_path": str(path), "observation_id": report.observation_id,
-            "source_id": report.source_id, "reused": False, "input_binding": binding}
+            "source_id": report.source_id, "reused": False, "input_binding": binding,
+            "publish_seconds": publish_seconds, "total_seconds": total_seconds}

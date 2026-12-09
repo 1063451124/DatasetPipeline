@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dataset-pipeline-probe"
+version = "3.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb>=2.0",
+    "openpyxl",
+    "psutil",
+    "filelock",
+    "ipywidgets",
+    "psycopg[binary]",
+]
+
+[tool.setuptools.packages.find]
+include = ["schema_probe*", "dataset_catalog*"]

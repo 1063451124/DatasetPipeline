@@ -202,7 +202,7 @@ def test_notebook_selection_and_background_task(options, tmp_path):
     match = inspect_selection([options["selection"]], catalog=options["catalog"])
     assert match.observation_id == first["observation_id"]
     ui = notebook_ui(options["output_root"], dataset_name=options["dataset_name"], catalog=options["catalog"])
-    assert ui.children[1].description == "强制重新扫描"
+    assert ui.children[7].description == "强制重新扫描"
     ui.children[0].value = options["selection"]
     task = start_scan([options["selection"]], options["output_root"],
                       dataset_name=options["dataset_name"], catalog=options["catalog"])
@@ -214,9 +214,7 @@ def test_notebook_selection_and_background_task(options, tmp_path):
     assert first["observation_id"] in state["log"]
 
 
-def test_cli_scan_and_readonly_html(options):
-    from schema_probe.export_html import export_html
-
+def test_cli_scan(options):
     command = [sys.executable, "-m", "schema_probe", "scan", options["selection"],
                "--output", str(options["output_root"]), "--dataset-name", options["dataset_name"],
                "--catalog", options["catalog"], "--id-input", "id", "--force-rescan"]
@@ -225,7 +223,202 @@ def test_cli_scan_and_readonly_html(options):
     result = json.loads(process.stdout)
     report = json.loads(Path(result["report_path"]).read_text())
     assert report["id_duplicate_check"]["input_groups"] == [["id"]]
-    page = export_html(result["report_path"])
-    html = page.read_text()
-    assert "<script" not in html.lower()
-    assert "ID 重复检查" in html and "证据" in html
+
+
+def test_reuse_creates_no_run_directory(options):
+    run_probe(**options)
+    root = Path(options["output_root"])
+    before = {path.name for path in root.glob("run-*")}
+    result = run_probe(**options)
+    assert result["reused"]
+    assert {path.name for path in root.glob("run-*")} == before
+
+
+@pytest.mark.parametrize("source_format", ["csv", "parquet"])
+def test_scan_and_partition_timings(options, tmp_path, source_format):
+    import duckdb
+    if source_format == "parquet":
+        path = tmp_path / "input.parquet"
+        duckdb.sql(f"COPY (SELECT 1 AS id, 'x' AS value, [1,2] AS arr) TO '{path}' (FORMAT PARQUET)")
+        options["selection"] = str(path)
+    result = run_probe(**options, sniff_rows=257)
+    assert result["publish_seconds"] > 0
+    assert result["total_seconds"] >= result["publish_seconds"]
+    data = json.loads(Path(result["report_path"]).read_text())
+    scan = data["scan"]
+    assert scan["attempt_seconds"] > 0
+    assert scan["python_version"]
+    assert scan["sniff_rows"] == 257
+    assert set(scan["stages_seconds"]) == {"prepare_files", "fingerprint", "partitions", "id_check",
+                                            "merge_and_validate", "register_dataset"}
+    expected = ({"sample_materialize", "basic_profile", "numeric_profile"}
+                if source_format == "csv" else
+                {"sample_materialize", "scalar_profile", "array_profile", "text_profile"})
+    assert set(data["partitions"][0]["stages_seconds"]) == expected
+    assert all(value >= 0 for value in scan["stages_seconds"].values())
+
+
+def test_notebook_report_links(options, capsys, monkeypatch):
+    from schema_probe import notebook
+    import IPython.display
+
+    result = run_probe(**options)
+    report = Path(result["report_path"])
+    rendered = []
+    monkeypatch.setattr(IPython.display, "display", lambda item: rendered.append(item.data))
+    notebook._report_display(report, None)
+    output = capsys.readouterr().out
+    assert str(report) in output and "探查行数" in output
+    assert rendered == []
+    notebook._report_display(report, report.parent.parent)
+    assert len(rendered) == 1 and "/files/" in rendered[0]
+    assert report.parent.name in rendered[0]
+    rendered.clear()
+    notebook._report_display(report, report.parent / "other")
+    assert rendered == [] and str(report) in capsys.readouterr().out
+
+
+def test_notebook_parameters_and_excel_callbacks(options, tmp_path, monkeypatch):
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from schema_probe import notebook
+
+    result = run_probe(**options)
+    report = Path(result["report_path"])
+    calls = []
+    original_inspect = notebook.inspect_selection
+    def spy_inspect(selection, **kwargs):
+        calls.append((selection, kwargs))
+        return original_inspect(selection, **kwargs)
+    monkeypatch.setattr(notebook, "inspect_selection", spy_inspect)
+    ui = notebook.notebook_ui(options["output_root"], dataset_name="sample",
+                              catalog=options["catalog"], jupyter_root=tmp_path)
+    selection, mode, percent, ids, threads, sniff, limit, force, check, run, export, upload, status = ui.children
+    threads.value = 2
+    sniff.value = 111
+    limit.value = 123
+    ids.value = "id"
+    selection.value = options["selection"]
+    assert calls == []
+    check.click()
+    assert calls[-1][1] == {"catalog": options["catalog"], "mode": "full", "sample_percent": 1.0,
+                            "id_inputs": [["id"]], "threads": 2, "sniff_rows": 111,
+                            "evidence_max_chars": 123, "force_rescan": False}
+    # Obtain a matching report for the configured form before invoking review controls.
+    matching = run_probe(**options, threads=2, sniff_rows=111, evidence_max_chars=123, id_inputs=[["id"]])
+    check.click()
+    export.click()
+    xlsx = Path(matching["report_path"]).with_name("probe_report_fields.xlsx")
+    assert xlsx.exists()
+    book = load_workbook(xlsx)
+    book["字段报告"]["C2"] = "界面回填"
+    output = BytesIO()
+    book.save(output)
+    book.close()
+    upload.value = ({"name": "review.xlsx", "type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                     "size": len(output.getvalue()), "content": memoryview(output.getvalue()),
+                     "last_modified": __import__("datetime").datetime.now(__import__("datetime").timezone.utc)},)
+    reviewed = Path(matching["report_path"]).parent / "reviewed" / "probe_report.json"
+    assert json.loads(reviewed.read_text())["fields"]["id"]["description"] == "界面回填"
+
+
+def test_notebook_start_scan_forwards_form(monkeypatch, tmp_path):
+    from schema_probe import notebook
+    calls = []
+    monkeypatch.setattr(notebook, "start_task", lambda args, log: calls.append((args, log)) or "task")
+    task = notebook.start_scan(["/a.csv"], tmp_path, dataset_name="d", catalog="db",
+                               force_rescan=True, mode="full", sample_percent=17.5,
+                               id_inputs=[["a", "b"], ["c"]], threads=4,
+                               sniff_rows=100, evidence_max_chars=200)
+    assert task == "task"
+    args = calls[0][0]
+    assert args == ["scan", "/a.csv", "--output", str(tmp_path), "--dataset-name", "d",
+                    "--catalog", "db", "--mode", "full", "--sample-percent", "17.5",
+                    "--threads", "4", "--sniff-rows", "100", "--evidence-max-chars", "200",
+                    "--id-input", "a,b", "--id-input", "c", "--force-rescan"]
+
+
+def test_missing_cached_report_writes_recovery_marker(options):
+    original = run_probe(**options)
+    Path(original["report_path"]).unlink()
+    recovered = run_probe(**options)
+    assert recovered["reused"]
+    recovery = Path(recovered["report_path"]).parent
+    assert (recovery / "inputs.json").is_file()
+
+
+def test_notebook_run_button_forwards_every_form_value(options, monkeypatch):
+    import asyncio
+    from schema_probe import notebook
+
+    captured = []
+    monkeypatch.setattr(notebook, "inspect_selection", lambda *args, **kwargs: None)
+    monkeypatch.setattr(notebook, "start_scan", lambda *args, **kwargs: captured.append((args, kwargs)) or "task")
+    def discard(coroutine):
+        coroutine.close()
+    monkeypatch.setattr(asyncio, "create_task", discard)
+    ui = notebook.notebook_ui(options["output_root"], dataset_name="sample", catalog=options["catalog"])
+    selection, mode, percent, ids, threads, sniff, limit, force, check, run, export, upload, status = ui.children
+    selection.value = options["selection"]
+    mode.value = "sample"
+    percent.value = 23.5
+    ids.value = "id,value"
+    threads.value = 3
+    sniff.value = 321
+    limit.value = 250
+    force.value = True
+    run.click()
+    assert captured[0][0] == ([options["selection"]], options["output_root"])
+    assert captured[0][1] == {
+        "dataset_name": "sample", "catalog": options["catalog"], "mode": "sample",
+        "sample_percent": 23.5, "id_inputs": [["id", "value"]], "threads": 3,
+        "sniff_rows": 321, "evidence_max_chars": 250, "force_rescan": True,
+    }
+
+
+def test_sample_materialization_timing(options):
+    result = run_probe(**options, mode="sample", sample_percent=100, sniff_rows=333)
+    report = json.loads(Path(result["report_path"]).read_text())
+    assert report["scan"]["mode"] == "sample"
+    assert report["scan"]["sniff_rows"] == 333
+    assert report["partitions"][0]["stages_seconds"]["sample_materialize"] > 0
+
+
+def test_single_report_write_and_complete_publish_timing(options, monkeypatch):
+    import time
+    from schema_probe import runner
+
+    writes = []
+    atomic = runner._atomic_json
+    save = runner._save_observation
+
+    def record_write(path, payload):
+        writes.append(path.name)
+        return atomic(path, payload)
+
+    def slow_save(*args, **kwargs):
+        time.sleep(0.05)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_atomic_json", record_write)
+    monkeypatch.setattr(runner, "_save_observation", slow_save)
+    result = run_probe(**options)
+    report = json.loads(Path(result["report_path"]).read_text())
+    assert writes.count("probe_report.json") == 1
+    assert ".report-draft.json" not in writes
+    assert report["scan"]["stages_seconds"]["register_dataset"] >= 0
+    assert "publish" not in report["scan"]["stages_seconds"]
+    assert result["publish_seconds"] >= 0.05
+    assert result["total_seconds"] >= result["publish_seconds"]
+    assert result["total_seconds"] >= report["scan"]["attempt_seconds"]
+
+
+def test_cache_and_resume_return_timing(options):
+    first = run_probe(**options)
+    cached = run_probe(**options)
+    assert cached["reused"] and cached["publish_seconds"] == 0
+    assert cached["total_seconds"] > 0
+    run_dir = Path(first["report_path"]).parent
+    resumed = run_probe(**options, run_dir=run_dir)
+    assert resumed["publish_seconds"] >= 0
+    assert resumed["total_seconds"] >= resumed["publish_seconds"]

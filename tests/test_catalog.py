@@ -89,3 +89,51 @@ def test_latest_observation_by_created_at(catalog, dataset, observation):
     catalog.save_observation(latest)
     catalog.save_observation(observation)
     assert catalog.find_latest_observation("content-1", "params-1") == latest
+
+
+def test_metadata_filename_and_escaped_path(tmp_path, dataset):
+    directory = tmp_path / "owner's data"
+    directory.mkdir()
+    store = open_catalog(str(directory / "metadata.duckdb"))
+    store.ensure_schema()
+    assert store.register_dataset(dataset) == dataset
+    assert store.find_dataset(dataset.content_fingerprint) == dataset
+    assert store.find_dataset_by_snapshot(dataset.snapshot_fingerprint) == dataset
+
+
+def test_attach_read_retries_when_another_process_holds_lock(tmp_path, dataset):
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    path = tmp_path / "metadata.duckdb"
+    store = open_catalog(str(path))
+    store.ensure_schema()
+    store.register_dataset(dataset)
+    script = """
+import duckdb,sys
+connection = duckdb.connect(sys.argv[1])
+print("locked", flush=True)
+sys.stdin.readline()
+connection.close()
+"""
+    process = subprocess.Popen([sys.executable, "-u", "-c", script, str(path)],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True)
+    try:
+        assert process.stdout.readline().strip() == "locked"
+        def release():
+            time.sleep(0.25)
+            process.stdin.write("\n")
+            process.stdin.flush()
+        thread = threading.Thread(target=release)
+        thread.start()
+        assert store.find_dataset(dataset.content_fingerprint) == dataset
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert process.wait(timeout=5) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
