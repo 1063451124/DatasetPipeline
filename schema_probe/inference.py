@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import re
 
+from .array_types import integer_array_type
 from .models import (
     CandidateType, EvidenceItem, FieldObservation, NestedObservation,
     NumericEnvelope, PartitionSummary,
@@ -184,7 +185,13 @@ def _recommend(name: str, counts: Counter, risks: Counter, numeric: NumericEnvel
             if status == "candidate":
                 status = "ambiguous"
     elif family in {"array", "object"}:
-        dtype = _nested_type(nested, family)
+        array_type = integer_array_type(counts, nested) if family == "array" else None
+        if array_type:
+            dtype = array_type
+        elif native and (family == "object" or family == "array"):
+            dtype = native["logical_type"]
+        else:
+            dtype = _nested_type(nested, family)
         if family == "array" and nested.other_arrays and dtype.startswith("array<int"):
             dtype = "array<json>"
         if "unknown" in dtype or "json" in dtype:

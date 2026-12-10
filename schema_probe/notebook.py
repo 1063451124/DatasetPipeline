@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 from urllib.parse import quote
 
-from .task import read_log, start_task, task_running
+from .task import poll_task, start_task
+from .inputs import parse_id_group
 
 
 def start_scan(selection: list[str], output_root: str | Path, *, dataset_name: str,
@@ -17,15 +18,14 @@ def start_scan(selection: list[str], output_root: str | Path, *, dataset_name: s
             "--threads", str(threads), "--sniff-rows", str(sniff_rows),
             "--evidence-max-chars", str(evidence_max_chars)]
     for group in id_inputs or []:
-        args.extend(["--id-input", ",".join(group)])
+        args.extend(["--id-input", json.dumps(group, ensure_ascii=False)])
     if force_rescan:
         args.append("--force-rescan")
-    return start_task(args, Path(output_root) / "probe.log")
+    return start_task(args, output_root)
 
 
 def poll_scan(task, offset: int = 0):
-    log, next_offset = read_log(task, offset)
-    return {"running": task_running(task), "log": log, "offset": next_offset}
+    return poll_task(task, offset)
 
 
 def inspect_selection(selection: list[str], *, catalog: str, mode: str = "full",
@@ -38,21 +38,20 @@ def inspect_selection(selection: list[str], *, catalog: str, mode: str = "full",
     import duckdb
     from dataclasses import asdict
     from dataset_catalog import open_catalog
-    from .runner import ENGINE_VERSION, _fingerprint, _identity, _LockedCatalog
+    from .runner import ENGINE_VERSION, params_fingerprint, _identity, _LockedCatalog
     from .source import content_fingerprint, prepare_files, resolve_files
 
     store = open_catalog(catalog)
     if not catalog.startswith(("postgres://", "postgresql://")):
         store = _LockedCatalog(store, catalog)
     store.ensure_schema()
-    inputs = prepare_files(resolve_files(selection), sniff_rows=sniff_rows, threads=threads)
+    selected = selection[0] if len(selection) == 1 else selection
+    inputs = prepare_files(resolve_files(selected), sniff_rows=sniff_rows, threads=threads)
     inputs, _ = _identity(inputs, store, None)
-    fingerprint = _fingerprint({
-        "mode": mode, "sample_percent": sample_percent if mode == "sample" else None,
-        "evidence_max_chars": evidence_max_chars, "id_inputs": id_inputs or [],
-        "engine_version": ENGINE_VERSION, "duckdb_version": duckdb.__version__,
-        "parsers": [asdict(parser) for parser in inputs.parsers],
-    })
+    fingerprint = params_fingerprint(
+        mode, sample_percent, evidence_max_chars, id_inputs, ENGINE_VERSION,
+        duckdb.__version__, [asdict(parser) for parser in inputs.parsers],
+    )
     return store.find_latest_observation(content_fingerprint(inputs.snapshots), fingerprint)
 
 
@@ -79,28 +78,29 @@ def _report_display(report_path: str | Path, jupyter_root: str | Path | None,
     print(summary)
 
 
-async def _monitor(task, status, jupyter_root, on_report):
-    offset, buffer = 0, ""
+async def _monitor(task, status, jupyter_root, current, generation):
+    offset = 0
     while True:
         state = poll_scan(task, offset)
         offset = state["offset"]
-        buffer += state["log"]
-        with status:
-            if state["log"]:
+        if state["log"] and generation == current["generation"]:
+            with status:
                 print(state["log"], end="")
         if not state["running"]:
             break
         await asyncio.sleep(1)
-    for line in reversed(buffer.splitlines()):
-        try:
-            result = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(result, dict) and result.get("report_path"):
-            on_report(result["report_path"])
-            with status:
-                _report_display(result["report_path"], jupyter_root)
-            break
+    if generation != current["generation"]:
+        return
+    with status:
+        if state["returncode"] != 0:
+            print(f"扫描失败，退出码 {state['returncode']}")
+            return
+        result = state["result"]
+        if not isinstance(result, dict) or not result.get("report_path"):
+            print("扫描失败：任务未返回报告路径")
+            return
+        current["report"] = result["report_path"]
+        _report_display(result["report_path"], jupyter_root)
 
 
 def notebook_ui(output_root: str | Path, *, dataset_name: str, catalog: str,
@@ -122,15 +122,18 @@ def notebook_ui(output_root: str | Path, *, dataset_name: str, catalog: str,
     run = widgets.Button(description="开始扫描")
     export = widgets.Button(description="导出评审 Excel")
     upload = widgets.FileUpload(description="上传回填 Excel", accept=".xlsx", multiple=False)
-    current = {"report": None}
+    current = {"report": None, "generation": 0}
 
     def parameters():
-        groups = [[value.strip() for value in line.split(",")] for line in ids.value.splitlines() if line.strip()]
+        groups = [parse_id_group(line) for line in ids.value.splitlines() if line.strip()]
         return {"mode": mode.value, "sample_percent": percent.value, "id_inputs": groups,
                 "threads": threads.value, "sniff_rows": sniff.value, "evidence_max_chars": limit.value,
                 "force_rescan": force.value}
 
     def on_selection(change):
+        from .runner import _valid_cached_file
+        current["generation"] += 1
+        current["report"] = None
         paths = [line.strip() for line in selection.value.splitlines() if line.strip()]
         with status:
             status.clear_output()
@@ -140,23 +143,27 @@ def notebook_ui(output_root: str | Path, *, dataset_name: str, catalog: str,
             try:
                 match = inspect_selection(paths, catalog=catalog, **parameters())
                 if match:
-                    if Path(match.report_path).is_file():
+                    if _valid_cached_file(Path(match.report_path), match):
                         current["report"] = match.report_path
-                    _report_display(match.report_path, jupyter_root, match.report_json)
+                        _report_display(match.report_path, jupyter_root, match.report_json)
+                    else:
+                        print("历史报告磁盘文件缺失或损坏，请点击开始扫描以从台账自动恢复")
                 else:
                     print("没有可复用的历史报告")
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"无法检查输入：{error}")
 
     def on_run(_):
+        current["generation"] += 1
+        current["report"] = None
+        generation = current["generation"]
         paths = [line.strip() for line in selection.value.splitlines() if line.strip()]
         if paths:
             task = start_scan(paths, output_root, dataset_name=dataset_name, catalog=catalog,
                               **parameters())
             with status:
-                print(f"已启动后台任务 PID {task.pid}")
-            asyncio.create_task(_monitor(task, status, jupyter_root,
-                                         lambda path: current.update(report=path)))
+                print(f"已启动后台任务 PID {getattr(task, 'pid', 'unknown')}")
+            asyncio.create_task(_monitor(task, status, jupyter_root, current, generation))
 
     def on_export(_):
         with status:

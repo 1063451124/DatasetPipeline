@@ -208,6 +208,16 @@ class DuckDBCatalog:
 
         self._run(save, write=True)
 
+    def get_observation(self, observation_id: str) -> ProbeObservation | None:
+        def find(connection: Any) -> ProbeObservation | None:
+            row = connection.execute(
+                f"SELECT {OBSERVATION_COLUMNS} FROM metadata.probe_observations "
+                "WHERE observation_id = ?", [observation_id],
+            ).fetchone()
+            return _observation(row)
+
+        return self._run(find, write=False)
+
     def find_latest_observation(
         self, content_fingerprint: str, params_fingerprint: str
     ) -> ProbeObservation | None:

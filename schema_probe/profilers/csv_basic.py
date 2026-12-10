@@ -31,7 +31,7 @@ def _classification(declarations):
     choices = " ".join(
         f"WHEN {_literal(name)} THEN {_literal(kind)}" for name, kind in declared_kinds.items()
     )
-    typed = f"CASE field {choices} END" if choices else "NULL::VARCHAR"
+    typed = f"CASE __probe_field {choices} END" if choices else "NULL::VARCHAR"
     json_kind = """
         WHEN declared_kind = 'json' THEN CASE WHEN left(v, 1) = '[' THEN 'json_array'
                                              WHEN left(v, 1) = '{' THEN 'json_object'
@@ -122,9 +122,10 @@ def _query_basic(connection, relation, columns, typed, classification, aggregate
     fields = ", ".join(map(_ident, columns))
     cursor = connection.execute(f"""
         WITH vertical AS (
-            FROM {relation} UNPIVOT INCLUDE NULLS (raw FOR field IN ({fields}))
+            FROM (SELECT {fields} FROM {relation})
+            UNPIVOT INCLUDE NULLS (__probe_raw FOR __probe_field IN ({fields}))
         ), source_tokens AS (
-            SELECT field, raw, {typed} AS declared_kind FROM vertical
+            SELECT __probe_field AS field, __probe_raw AS raw, {typed} AS declared_kind FROM vertical
         ), tokens AS (
             SELECT *, CASE WHEN declared_kind IS NULL OR declared_kind = 'json' THEN trim(raw) ELSE raw END AS v
             FROM source_tokens

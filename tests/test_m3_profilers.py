@@ -162,7 +162,7 @@ def test_parquet_nested_and_dates(tmp_path):
                                      list(inputs.columns), "part-00001")
     report = _report(part, {}, path)
     assert validate_report(report) == []
-    assert report.fields["s"].candidate.recommended_logical_type == "object<a:int8,b:array<int8>>"
+    assert report.fields["s"].candidate.recommended_logical_type == "object<a:int64,b:array<int64>>"
 
 
 def test_hugeint_min_native_array(tmp_path):

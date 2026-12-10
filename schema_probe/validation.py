@@ -1,5 +1,171 @@
 """Validate cross-field invariants in schema-probe v5 reports."""
+import math
+import types
+import typing
+from dataclasses import fields, is_dataclass
 from .models import FieldObservation, ProbeReport
+from .array_types import integer_array_type
+
+
+def _object(value, path, required=()):
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} must be an object")
+    missing = set(required) - value.keys()
+    if missing:
+        raise ValueError(f"{path} missing required keys: {', '.join(sorted(missing))}")
+
+
+def _typed(value, kind, path):
+    if not isinstance(value, kind):
+        raise ValueError(f"{path} must be {kind.__name__}")
+
+
+def _matches(value, expected):
+    if expected is typing.Any:
+        return True
+    origin = typing.get_origin(expected)
+    args = typing.get_args(expected)
+    if origin in (types.UnionType, typing.Union):
+        return any(_matches(value, item) for item in args)
+    if origin is list:
+        return isinstance(value, list) and all(_matches(item, args[0]) for item in value)
+    if origin is dict:
+        return isinstance(value, dict) and all(_matches(k, args[0]) and _matches(v, args[1]) for k, v in value.items())
+    if expected is float:
+        return type(value) in (int, float)
+    if expected is int:
+        return type(value) is int
+    return isinstance(value, expected)
+
+
+def _dataclass_scalars(value, model, path):
+    hints = typing.get_type_hints(model)
+    def contains_model(expected):
+        return (isinstance(expected, type) and is_dataclass(expected)) or any(
+            contains_model(child) for child in typing.get_args(expected)
+        )
+    for item in fields(model):
+        if item.name not in value:
+            continue
+        if model.__name__ == "NumericEnvelope" and value[item.name] is None and value.get("observed_numeric") == 0:
+            continue
+        expected = hints[item.name]
+        # Nested dataclasses are inspected separately before construction.
+        if contains_model(expected):
+            continue
+        if not _matches(value[item.name], expected):
+            raise ValueError(f"{path}.{item.name} has invalid type")
+
+
+def _raw_field(value, path, partition=False):
+    from .models import CandidateType, EvidenceItem, FieldObservation, NestedObservation, NumericEnvelope
+    _object(value, path, ("nested", "numeric", "risk_counts") if partition else
+            ("type_counts", "risk_counts", "numeric", "nested", "evidence", "candidate"))
+    for key in ("type_counts", "risk_counts"):
+        if key in value:
+            _object(value[key], f"{path}.{key}")
+            if any(type(v) is not int for v in value[key].values()):
+                raise ValueError(f"{path}.{key} values must be integers")
+    _object(value["nested"], f"{path}.nested", ("path_types",))
+    _dataclass_scalars(value, FieldObservation, path)
+    _dataclass_scalars(value["nested"], NestedObservation, f"{path}.nested")
+    _object(value["nested"]["path_types"], f"{path}.nested.path_types")
+    if value["numeric"] is not None:
+        _object(value["numeric"], f"{path}.numeric")
+        _dataclass_scalars(value["numeric"], NumericEnvelope, f"{path}.numeric")
+        if value["numeric"].get("coverage") is not None:
+            _object(value["numeric"]["coverage"], f"{path}.numeric.coverage", ("observed", "measured", "complete"))
+    if not partition:
+        _typed(value["evidence"], list, f"{path}.evidence")
+        for evidence in value["evidence"]:
+            _object(evidence, f"{path}.evidence item", ("value", "lexical_type", "partition_id", "original_length", "truncated", "reasons", "severity"))
+            _dataclass_scalars(evidence, EvidenceItem, f"{path}.evidence item")
+            _typed(evidence["reasons"], list, f"{path}.evidence.reasons")
+        _object(value["candidate"], f"{path}.candidate", (
+            "recommended_logical_type", "status", "reason", "dominant_family",
+            "dominant_share", "incompatible_count",
+        ))
+        _dataclass_scalars(value["candidate"], CandidateType, f"{path}.candidate")
+
+
+def validate_raw_report(data):
+    from .models import ProbeReport, ScanInfo, SourceFile
+    _object(data, "report", ("report_schema_version", "observation_id", "dataset_id", "source_refs", "source_files", "columns", "scan", "partitions", "fields"))
+    _dataclass_scalars(data, ProbeReport, "report")
+    for key in ("source_refs", "source_files", "columns", "partitions"):
+        _typed(data[key], list, key)
+    if any(not isinstance(name, str) for name in data["columns"]):
+        raise ValueError("columns must contain strings")
+    _object(data["scan"], "scan", ("mode", "rows_profiled", "engine_version", "duckdb_version", "attempt_seconds", "stages_seconds"))
+    _dataclass_scalars(data["scan"], ScanInfo, "scan")
+    _object(data["scan"]["stages_seconds"], "scan.stages_seconds")
+    for source in data["source_files"]:
+        _object(source, "source file", ("partition_id", "path", "size_bytes", "mtime_ns", "content_identity", "parser"))
+        _dataclass_scalars(source, SourceFile, "source file")
+        _object(source["parser"], "source file parser")
+    _object(data["fields"], "fields")
+    for name, value in data["fields"].items():
+        _raw_field(value, f"fields.{name}")
+    for part in data["partitions"]:
+        _object(part, "partition", ("partition_id", "rows_profiled", "stages_seconds", "type_counts", "fields"))
+        for key in ("stages_seconds", "type_counts", "fields"):
+            _object(part[key], f"partition.{key}")
+        if not isinstance(part["partition_id"], str) or type(part["rows_profiled"]) is not int:
+            raise ValueError("partition identity or row count has invalid type")
+        for counts in part["type_counts"].values():
+            _object(counts, "partition.type_counts entry")
+            if any(type(value) is not int for value in counts.values()):
+                raise ValueError("partition.type_counts values must be integers")
+        if set(part["fields"]) != set(part["type_counts"]):
+            raise ValueError("partition fields and type_counts differ")
+        for name, value in part["fields"].items():
+            _raw_field(value, f"partition.fields.{name}", True)
+    if data.get("id_duplicate_check") is not None:
+        check = data["id_duplicate_check"]
+        _object(check, "id_duplicate_check", ("input_groups", "checks"))
+        _typed(check["input_groups"], list, "id_duplicate_check.input_groups")
+        _typed(check["checks"], list, "id_duplicate_check.checks")
+        for group in check["input_groups"]:
+            _typed(group, list, "id_duplicate_check group")
+            if any(not isinstance(x, str) for x in group):
+                raise ValueError("ID columns must be strings")
+        for item in check["checks"]:
+            _object(item, "duplicate check", ("columns", "eligible_rows", "missing_input_rows", "duplicate_values", "duplicate_rows", "excess_rows"))
+            _typed(item["columns"], list, "duplicate check columns")
+            if any(not isinstance(name, str) for name in item["columns"]):
+                raise ValueError("duplicate check columns must be strings")
+
+
+def _duplicate_checks(report):
+    item = report.id_duplicate_check
+    if item is None:
+        return []
+    groups = item.input_groups
+    if not groups or any(not group or len(set(group)) != len(group) or set(group) - set(report.columns) for group in groups):
+        return ["Invalid ID input groups"]
+    expected = {tuple(group) for group in groups} | {(name,) for group in groups for name in group}
+    actual = []
+    errors = []
+    for check in item.checks:
+        try:
+            actual.append(tuple(check["columns"]))
+            e, m, v, d, x = (check[k] for k in ("eligible_rows", "missing_input_rows", "duplicate_values", "duplicate_rows", "excess_rows"))
+            if (any(type(n) is not int for n in (e, m, v, d, x)) or
+                min(e, m, v, d, x) < 0 or e + m != report.scan.rows_profiled or
+                not v <= d <= e or x != d - v or (v and d < 2 * v) or (not v and d)):
+                errors.append("Invalid ID duplicate counts")
+        except (KeyError, TypeError, ValueError):
+            errors.append("Invalid ID duplicate check")
+    if len(actual) != len(expected) or set(actual) != expected:
+        errors.append("ID checks do not cover configured groups")
+    return errors
+
+
+def _timings(report):
+    values = [report.scan.attempt_seconds, *report.scan.stages_seconds.values()]
+    for part in report.partitions:
+        values.extend(part.stages_seconds.values())
+    return all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in values)
 
 
 def _review(name: str, field: FieldObservation) -> list[str]:
@@ -113,13 +279,9 @@ def _candidate(name: str, item: FieldObservation) -> list[str]:
     if isinstance(dtype, str) and dtype.startswith("decimal(") and numeric is not None:
         if dtype != f"decimal({numeric.decimal_precision},{numeric.decimal_scale})":
             errors.append(f"{name}: decimal candidate differs from numeric precision")
-    if (candidate.dominant_family == "array" and item.non_null_count
-            and 100 * item.type_counts.get("json_array", 0) >= 80 * item.non_null_count
-            and item.nested.arrays_with_integers and not item.nested.other_arrays):
-        width = item.nested.max_array_width
-        expected = "integer_text" if width == 129 else f"int{width}"
-        if dtype != f"array<{expected}>":
-            errors.append(f"{name}: array candidate differs from observed width")
+    expected_array = integer_array_type(item.type_counts, item.nested)
+    if candidate.dominant_family == "array" and expected_array and dtype != expected_array:
+        errors.append(f"{name}: array candidate differs from observed width")
     return errors
 
 
@@ -144,6 +306,11 @@ def _field(name: str, item: FieldObservation, report: ProbeReport) -> list[str]:
 
 def validate_report(report: ProbeReport) -> list[str]:
     errors = []
+    if not _timings(report):
+        errors.append("Timings must be finite nonnegative numbers")
+    errors.extend(_duplicate_checks(report))
+    if any(set(part.fields) != set(report.columns) for part in report.partitions):
+        errors.append("Partition fields differ from columns")
     if report.report_schema_version != 5 or report.scan.profile_model != "shared_tokens":
         errors.append("Expected a shared_tokens v5 report")
     if report.scan.mode not in {"full", "sample"} or not report.observation_id or not report.dataset_id:

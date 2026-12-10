@@ -11,39 +11,48 @@ from .models import read_report, validate_report
 from .runner import _atomic_json
 
 
+def _append(sheet, values):
+    sheet.append(values)
+    for cell, value in zip(sheet[sheet.max_row], values):
+        if isinstance(value, str):
+            cell.data_type = "s"
+
+
 def export_review_xlsx(report_path: str | Path, output_path: str | Path | None = None) -> Path:
     report = read_report(report_path)
     output = Path(output_path) if output_path else Path(report_path).with_name("probe_report_fields.xlsx")
+    if output.resolve() == Path(report_path).resolve():
+        raise ValueError("Excel output must differ from the report path")
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "字段报告"
-    sheet.append(["字段", "推荐类型", "字段描述", "类型统计", "非空", "确认空值", "疑似空值"])
+    _append(sheet, ["字段", "推荐类型", "字段描述", "类型统计", "非空", "确认空值", "疑似空值"])
     for name in report.columns:
         field = report.fields[name]
         candidate = field.candidate.recommended_logical_type if field.candidate else None
-        sheet.append([name, candidate, field.description or "", str(field.type_counts),
+        _append(sheet, [name, candidate, field.description or "", str(field.type_counts),
                       field.non_null_count, field.confirmed_null_count, field.suspected_null_count])
         sheet.cell(sheet.max_row, 3).fill = PatternFill("solid", fgColor="DCEFFF")
     sheet.freeze_panes = "A2"
     for column, width in {"A": 28, "B": 24, "C": 45, "D": 42, "E": 14, "F": 14, "G": 14}.items():
         sheet.column_dimensions[column].width = width
     evidence_sheet = workbook.create_sheet("证据")
-    evidence_sheet.append(["字段", "原因", "级别", "原长度", "值", "分片", "截断"])
+    _append(evidence_sheet, ["字段", "原因", "级别", "原长度", "值", "分片", "截断"])
     for name in report.columns:
         for cell in report.fields[name].evidence:
-            evidence_sheet.append([name, ", ".join(cell.reasons), cell.severity, cell.original_length,
+            _append(evidence_sheet, [name, ", ".join(cell.reasons), cell.severity, cell.original_length,
                                    cell.value, cell.partition_id, cell.truncated])
     checks = workbook.create_sheet("ID 重复检查")
-    checks.append(["字段", "有效行数", "缺失行数", "重复值数", "重复行数", "超出唯一行数", "样例"])
+    _append(checks, ["字段", "有效行数", "缺失行数", "重复值数", "重复行数", "超出唯一行数", "样例"])
     if report.id_duplicate_check:
         for item in report.id_duplicate_check.checks:
-            checks.append([", ".join(item["columns"]), item["eligible_rows"], item["missing_input_rows"],
+            _append(checks, [", ".join(item["columns"]), item["eligible_rows"], item["missing_input_rows"],
                            item["duplicate_values"], item["duplicate_rows"], item["excess_rows"],
                            str(item["examples"])])
     info = workbook.create_sheet("报告信息")
-    info.append(["项目", "内容"])
-    info.append(["观察编号", report.observation_id])
-    info.append(["数据集", report.dataset_id])
+    _append(info, ["项目", "内容"])
+    _append(info, ["观察编号", report.observation_id])
+    _append(info, ["数据集", report.dataset_id])
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:

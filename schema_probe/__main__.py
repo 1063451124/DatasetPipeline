@@ -3,7 +3,8 @@ import argparse
 import json
 from pathlib import Path
 
-from .models import read_report, validate_report
+from .models import read_report
+from .inputs import parse_id_group
 
 
 def main(argv=None):
@@ -36,8 +37,9 @@ def main(argv=None):
     if args.command == "scan":
         from .runner import run_probe
         trusted = json.loads(Path(args.trusted_content_ids).read_text(encoding="utf-8")) if args.trusted_content_ids else None
-        groups = [[name.strip() for name in group.split(",")] for group in args.id_input]
-        result = run_probe(args.inputs, args.output, dataset_name=args.dataset_name, catalog=args.catalog,
+        groups = [parse_id_group(group) for group in args.id_input]
+        selection = args.inputs[0] if len(args.inputs) == 1 else args.inputs
+        result = run_probe(selection, args.output, dataset_name=args.dataset_name, catalog=args.catalog,
                            mode=args.mode, sample_percent=args.sample_percent,
                            force_rescan=args.force_rescan, run_dir=args.run_dir, id_inputs=groups,
                            threads=args.threads, sniff_rows=args.sniff_rows,
@@ -45,7 +47,8 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False))
     elif args.command == "audit":
         try:
-            errors = validate_report(read_report(args.report))
+            read_report(args.report)
+            errors = []
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors = [str(error)]
         print(json.dumps({"valid": not errors, "errors": errors}, ensure_ascii=False))

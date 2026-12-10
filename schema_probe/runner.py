@@ -3,6 +3,8 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
+import re
 import os
 import platform
 from time import perf_counter
@@ -17,7 +19,7 @@ from filelock import FileLock
 from dataset_catalog import PartitionSpec, ProbeObservation, SourceDataset, open_catalog
 from .id_check import check_duplicates
 from .inference import merge_partitions
-from .models import ProbeReport, ScanInfo, SourceFile, _parse_partition, validate_report
+from .models import ProbeReport, ScanInfo, SourceFile, parse_checkpoint_partition, validate_report
 from .profilers.csv import profile_csv_partition
 from .profilers.parquet import profile_parquet_partition
 from .source import (PreparedInputs, compute_edge_sha256, compute_sha256, content_fingerprint,
@@ -67,26 +69,74 @@ def _fingerprint(value) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _identity(inputs: PreparedInputs, catalog, trusted: dict[str, str] | None):
+
+
+def params_fingerprint(mode, sample_percent, evidence_max_chars, id_inputs,
+                       engine_version, duckdb_version, parsers):
+    groups = list(dict.fromkeys(tuple(group) for group in (id_inputs or [])))
+    return _fingerprint({
+        "mode": mode, "sample_percent": sample_percent if mode == "sample" else None,
+        "evidence_max_chars": evidence_max_chars, "id_inputs": groups,
+        "engine_version": engine_version, "duckdb_version": duckdb_version, "parsers": parsers,
+    })
+
+
+def validate_run_options(mode, sample_percent, threads, sniff_rows, evidence_max_chars,
+                         force_rescan, run_dir, trusted_content_ids, paths):
+    if mode not in {"full", "sample"}:
+        raise ValueError("Invalid scan mode")
+    if (type(sample_percent) not in (int, float) or not math.isfinite(sample_percent)
+            or not 0 < sample_percent <= 100):
+        raise ValueError("sample_percent must be finite and in (0, 100]")
+    for name, value in (("threads", threads), ("sniff_rows", sniff_rows)):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if type(evidence_max_chars) is not int or not 1 <= evidence_max_chars <= 512:
+        raise ValueError("evidence_max_chars must be in [1, 512]")
+    if force_rescan and run_dir is not None:
+        raise ValueError("force_rescan and run_dir are mutually exclusive")
+    if trusted_content_ids is not None:
+        if not isinstance(trusted_content_ids, dict) or set(trusted_content_ids) - set(paths):
+            raise ValueError("trusted_content_ids keys must be resolved input paths")
+        if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value)
+               for value in trusted_content_ids.values()):
+            raise ValueError("trusted_content_ids values must be 64 hexadecimal SHA-256 characters")
+
+
+def validate_id_inputs(id_inputs, columns):
+    if id_inputs is None:
+        return
+    if not isinstance(id_inputs, list):
+        raise ValueError("id_inputs must be a list of nonempty column groups")
+    for group in id_inputs:
+        if (not isinstance(group, list) or not group
+                or any(not isinstance(name, str) or not name.strip() for name in group)
+                or len(set(group)) != len(group) or not set(group) <= set(columns)):
+            raise ValueError("Invalid ID input group")
+
+
+def _identity(inputs: PreparedInputs, catalog, trusted: dict[str, str] | None, *, force_rescan: bool = False):
     trusted = trusted or {}
     unknown = set(trusted) - {s.path for s in inputs.snapshots}
     if unknown:
         raise ValueError("trusted_content_ids contains unknown paths")
     if trusted and all(s.path in trusted for s in inputs.snapshots):
-        snapshots = tuple(replace(s, edge_sha256="", content_identity=trusted[s.path].removeprefix("sha256:"))
+        snapshots = tuple(replace(s, edge_sha256="", content_identity=trusted[s.path].lower())
                           for s in inputs.snapshots)
         verify_file_snapshots(snapshots)
         return PreparedInputs(inputs.columns, inputs.parsers, snapshots), None
     snapshots = tuple(replace(s, edge_sha256=compute_edge_sha256(s.path)) for s in inputs.snapshots)
     verify_file_snapshots(snapshots)
     snap_id = snapshot_fingerprint(snapshots)
-    existing = catalog.find_dataset_by_snapshot(snap_id) if not trusted else None
+    existing = catalog.find_dataset_by_snapshot(snap_id) if not trusted and not force_rescan else None
     if existing is not None:
         hashes = [p.sha256 for p in existing.partitions]
+    elif force_rescan:
+        hashes = [compute_sha256(s.path) for s in snapshots]
     else:
         hashes = [trusted[s.path] if s.path in trusted else compute_sha256(s.path) for s in snapshots]
     verify_file_snapshots(snapshots)
-    snapshots = tuple(replace(s, content_identity=sha.removeprefix("sha256:"))
+    snapshots = tuple(replace(s, content_identity=sha.lower())
                       for s, sha in zip(snapshots, hashes, strict=True))
     return PreparedInputs(inputs.columns, inputs.parsers, snapshots), snap_id
 
@@ -100,9 +150,17 @@ def _source(inputs: PreparedInputs, name: str, snapshot_id: str, content_id: str
                          len(partitions), partitions, None, _now())
 
 
-def _checkpoint(path: Path):
+def _checkpoint(path: Path, signature: dict, partition_id: str):
     data = json.loads(path.read_text(encoding="utf-8"))
-    return _parse_partition(data)
+    expected = {"checkpoint_version": 1, "partition_id": partition_id,
+                "content_fingerprint": signature["content_fingerprint"],
+                "params_fingerprint": signature["params_fingerprint"], "engine_version": ENGINE_VERSION}
+    if any(data.get(key) != value for key, value in expected.items()):
+        raise ValueError(f"Checkpoint signature differs: {path}")
+    partition = parse_checkpoint_partition(data["partition"])
+    if partition.partition_id != partition_id:
+        raise ValueError(f"Checkpoint partition ID differs: {path}")
+    return partition
 
 
 def _scan_partition(connection, inputs: PreparedInputs, index: int, mode: str,
@@ -115,28 +173,53 @@ def _scan_partition(connection, inputs: PreparedInputs, index: int, mode: str,
                    evidence_max_chars=evidence_max_chars)
 
 
-def _observation(report: ProbeReport, content_id: str, params_id: str, path: Path) -> ProbeObservation:
+def _observation(report: ProbeReport, content_id: str, params_id: str, path: Path, payload: dict) -> ProbeObservation:
     return ProbeObservation(report.observation_id, report.source_id, report.scan.mode, params_id,
                             ENGINE_VERSION, report.scan.rows_profiled, str(path),
-                            report.to_dict(), datetime.fromisoformat(report.scan.finished_at))
+                            payload, datetime.fromisoformat(report.scan.finished_at))
 
 
 def _save_observation(catalog, obs: ProbeObservation, content_id: str) -> None:
     try:
         catalog.save_observation(obs)
     except Exception:
-        latest = catalog.find_latest_observation(content_id, obs.params_fingerprint)
-        if latest is None or latest.observation_id != obs.observation_id or latest.report_json != obs.report_json:
+        existing = catalog.get_observation(obs.observation_id)
+        if (existing is None or existing.source_id != obs.source_id
+                or existing.params_fingerprint != obs.params_fingerprint
+                or existing.report_json != obs.report_json):
             raise
 
 
-def _resume_published(path: Path, catalog, content_id: str, params_id: str):
-    report = ProbeReport.from_dict(json.loads(path.read_text(encoding="utf-8")))
+def _resume_published(path: Path, catalog, inputs, name, snapshot_id, content_id, params_id):
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    report = ProbeReport.from_dict(payload)
     errors = validate_report(report)
     if errors:
         raise ValueError("; ".join(errors))
-    _save_observation(catalog, _observation(report, content_id, params_id, path), content_id)
+    recorded = [(s.content_identity, s.size_bytes) for s in report.source_files]
+    current = [("sha256:" + s.content_identity, s.size_bytes) for s in inputs.snapshots]
+    check_params = params_fingerprint(
+        report.scan.mode, report.scan.sample_percent, report.scan.evidence_max_chars,
+        report.id_duplicate_check.input_groups if report.id_duplicate_check else [],
+        report.scan.engine_version, report.scan.duckdb_version, [s.parser for s in report.source_files],
+    )
+    if recorded != current or check_params != params_id or not report.source_id:
+        raise ValueError("Published report does not match the current inputs and parameters")
+    source = replace(_source(inputs, name, snapshot_id, content_id), source_id=report.source_id)
+    canonical = catalog.register_dataset(source)
+    if canonical.source_id != report.source_id:
+        raise ValueError("Published report source ID conflicts with catalog")
+    _save_observation(catalog, _observation(report, content_id, params_id, path, payload), content_id)
     return report
+
+
+def _valid_cached_file(path: Path, obs: ProbeObservation) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        report = ProbeReport.from_dict(data)
+        return report.observation_id == obs.observation_id and data == obs.report_json and not validate_report(report)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def run_probe(selection: str | list[str], output_root: str | Path, *,
@@ -145,29 +228,31 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
               id_inputs: list[list[str]] | None = None, force_rescan: bool = False,
               trusted_content_ids: dict[str, str] | None = None,
               run_dir: str | Path | None = None, sniff_rows: int = 20480, threads: int = 1) -> dict:
-    if mode not in {"full", "sample"} or (mode == "sample" and id_inputs):
-        raise ValueError("Invalid mode or ID check requested for a sample")
+    paths = resolve_files(selection)
+    validate_run_options(mode, sample_percent, threads, sniff_rows, evidence_max_chars,
+                         force_rescan, run_dir, trusted_content_ids, paths)
+    if mode == "sample" and id_inputs:
+        raise ValueError("ID duplicate checking requires a full scan")
     started_perf = perf_counter()
     started_at = _now()
     timings = {"prepare_files": 0.0, "fingerprint": 0.0, "partitions": 0.0,
                "id_check": 0.0, "merge_and_validate": 0.0, "register_dataset": 0.0}
     root = Path(output_root).expanduser().resolve()
+    started = perf_counter()
+    inputs = prepare_files(paths, sniff_rows=sniff_rows, threads=threads)
+    validate_id_inputs(id_inputs, inputs.columns)
+    timings["prepare_files"] = perf_counter() - started
     store = open_catalog(catalog)
     if not catalog.startswith(("postgres://", "postgresql://")):
         store = _LockedCatalog(store, catalog)
     store.ensure_schema()
     started = perf_counter()
-    inputs = prepare_files(resolve_files(selection), sniff_rows=sniff_rows, threads=threads)
-    timings["prepare_files"] = perf_counter() - started
-    started = perf_counter()
-    inputs, snapshot_id = _identity(inputs, store, trusted_content_ids)
+    inputs, snapshot_id = _identity(inputs, store, trusted_content_ids, force_rescan=force_rescan)
     content_id = content_fingerprint(inputs.snapshots)
-    params_id = _fingerprint({
-        "mode": mode, "sample_percent": sample_percent if mode == "sample" else None,
-        "evidence_max_chars": evidence_max_chars, "id_inputs": id_inputs or [],
-        "engine_version": ENGINE_VERSION, "duckdb_version": duckdb.__version__,
-        "parsers": [asdict(parser) for parser in inputs.parsers],
-    })
+    params_id = params_fingerprint(
+        mode, sample_percent, evidence_max_chars, id_inputs, ENGINE_VERSION,
+        duckdb.__version__, [asdict(parser) for parser in inputs.parsers],
+    )
     timings["fingerprint"] = perf_counter() - started
     binding = [{"partition_id": item.partition_id, "path": item.path} for item in inputs.snapshots]
     if run_dir is None and not force_rescan:
@@ -178,16 +263,16 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
             if errors:
                 raise ValueError("; ".join(errors))
             path = Path(previous.report_path)
-            if path.is_file():
+            if _valid_cached_file(path, previous):
                 return {"report_path": str(path), "observation_id": report.observation_id,
                         "source_id": report.source_id, "reused": True, "input_binding": binding,
                         "publish_seconds": 0.0, "total_seconds": perf_counter() - started_perf}
             restore_started = perf_counter()
-            run = root / ("run-" + uuid4().hex)
-            run.mkdir(parents=True, exist_ok=True)
-            path = run / "probe_report.json"
-            _atomic_json(run / "inputs.json", {"content_fingerprint": content_id, "params_fingerprint": params_id})
-            _atomic_json(path, report.to_dict())
+            path = root / "restored" / previous.observation_id / "probe_report.json"
+            if not _valid_cached_file(path, previous):
+                _atomic_json(path.parent / "inputs.json",
+                             {"content_fingerprint": content_id, "params_fingerprint": params_id})
+                _atomic_json(path, previous.report_json)
             return {"report_path": str(path), "observation_id": report.observation_id,
                     "source_id": report.source_id, "reused": True, "input_binding": binding,
                     "publish_seconds": perf_counter() - restore_started,
@@ -197,13 +282,15 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
     with FileLock(str(run / ".scan.lock"), timeout=0):
         marker = run / "inputs.json"
         signature = {"content_fingerprint": content_id, "params_fingerprint": params_id}
+        if not marker.exists() and (any(run.glob("part-*.json")) or (run / "probe_report.json").exists()):
+            raise ValueError("Run contains checkpoints or a report but has no inputs.json")
         if marker.exists() and json.loads(marker.read_text()) != signature:
             raise ValueError("Run inputs or parameters changed")
         _atomic_json(marker, signature)
         report_path = run / "probe_report.json"
         if report_path.exists():
             publish_started = perf_counter()
-            report = _resume_published(report_path, store, content_id, params_id)
+            report = _resume_published(report_path, store, inputs, dataset_name, snapshot_id, content_id, params_id)
             return {"report_path": str(report_path), "observation_id": report.observation_id,
                     "source_id": report.source_id, "reused": False, "input_binding": binding,
                     "publish_seconds": perf_counter() - publish_started,
@@ -223,12 +310,15 @@ def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
             path = run / f"{snapshot.partition_id}.json"
             if path.exists():
                 print(f"RESUME {snapshot.partition_id}", file=sys.stderr, flush=True)
-                part = _checkpoint(path)
+                part = _checkpoint(path, {"content_fingerprint": content_id, "params_fingerprint": params_id},
+                                   snapshot.partition_id)
             else:
                 print(f"START {snapshot.partition_id}", file=sys.stderr, flush=True)
-                verify_file_snapshots(inputs.snapshots)
+                verify_file_snapshots((snapshot,))
                 part = _scan_partition(connection, inputs, index, mode, percent, limit)
-                _atomic_json(path, asdict(part))
+                _atomic_json(path, {"checkpoint_version": 1, "partition_id": snapshot.partition_id,
+                                    "content_fingerprint": content_id, "params_fingerprint": params_id,
+                                    "engine_version": ENGINE_VERSION, "partition": asdict(part)})
                 print(f"FINISH {snapshot.partition_id} rows={part.rows_profiled}", file=sys.stderr, flush=True)
             partitions.append(part)
         timings["partitions"] = perf_counter() - stage_started
@@ -262,8 +352,9 @@ def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
     path = run / "probe_report.json"
     report.scan.attempt_seconds = perf_counter() - started_perf
     report.scan.finished_at = _now().isoformat()
-    _atomic_json(path, report.to_dict())
-    _save_observation(store, _observation(report, content_id, params_id, path), content_id)
+    payload = report.to_dict()
+    _atomic_json(path, payload)
+    _save_observation(store, _observation(report, content_id, params_id, path, payload), content_id)
     publish_seconds = perf_counter() - stage_started
     total_seconds = perf_counter() - started_perf
     return {"report_path": str(path), "observation_id": report.observation_id,
