@@ -1,6 +1,4 @@
 """Exact numeric statistics for CSV tokens."""
-import re
-
 from schema_probe.source import _literal
 
 INTEGER_PATTERN = r"^[+-]?[0-9]+$"
@@ -14,11 +12,11 @@ def _ident(value):
 NUMERIC_QUERY = """
 WITH vertical AS (
     UNPIVOT (SELECT {cols} FROM {relation})
-    ON {cols} INTO NAME field VALUE raw
+    ON {cols} INTO NAME __probe_field VALUE __probe_raw
 ), numeric_tokens AS (
-    SELECT field, raw, trim(raw) AS value
+    SELECT __probe_field AS field, __probe_raw AS raw, trim(__probe_raw) AS value
     FROM vertical
-    WHERE regexp_full_match(trim(raw), {numeric_regex})
+    WHERE regexp_full_match(trim(__probe_raw), {numeric_regex})
 ), components AS (
     SELECT field, raw, value,
            split_part(lower(value), 'e', 1) AS mantissa,
@@ -58,9 +56,9 @@ WITH vertical AS (
 SELECT field,
        count(*) AS observed_numeric,
        max(integer_digits_required) AS exact_integer_digits_max,
-       arg_max(raw, integer_digits_required) AS source_max_integer_digits,
+       arg_max(struct_pack(raw := raw, is_integer := is_integer), integer_digits_required) AS source_max_integer_digits,
        max(fraction_digits_required) AS exact_fraction_digits_max,
-       arg_max(raw, fraction_digits_required) AS source_max_fraction_digits,
+       arg_max(struct_pack(raw := raw, is_integer := is_integer), fraction_digits_required) AS source_max_fraction_digits,
        max(length(ltrim(digit_sequence, '0'))) AS significant_digits_max,
        max(mantissa_fraction_count) AS fraction_digits_max,
        count(*) FILTER (WHERE NOT zero_mantissa
@@ -120,7 +118,7 @@ def measure_numeric(
             f"ELSE {significant} END)"
         )
         exact_extrema = ", " + ", ".join(
-            f"arg_{selector}(raw, {sort_key}) AS source_native_{selector}" for selector in ("min", "max")
+            f"arg_{selector}(struct_pack(raw := raw, is_integer := is_integer), {sort_key}) AS source_native_{selector}" for selector in ("min", "max")
         )
     cursor = connection.execute(NUMERIC_QUERY.format(
         cols=cols, relation=relation, numeric_regex=numeric_regex,
@@ -144,13 +142,14 @@ def _numeric_results(cursor, evidence_max_chars, declarations):
         declared = declarations.get(name, {}).get("kind")
         for selector in ("min", "max"):
             reason = f"native_{selector}"
-            value = result.pop("source_" + reason, None)
-            if value is not None:
-                sources[reason] = value
-                metrics[reason] = int(value) if declared == "integer" else value
-        for reason, value in sources.items():
-            if value is not None:
-                kind = declared or ("integer" if re.fullmatch(INTEGER_PATTERN, value.strip(" ")) else "decimal")
+            cell = result.pop("source_" + reason, None)
+            if cell is not None:
+                sources[reason] = cell
+                metrics[reason] = int(cell["raw"]) if declared == "integer" else cell["raw"]
+        for reason, cell in sources.items():
+            if cell is not None:
+                value = cell["raw"]
+                kind = declared or ("integer" if cell["is_integer"] else "decimal")
                 evidence.append({
                     "value": value[:evidence_max_chars], "lexical_type": kind,
                     "original_length": len(value), "truncated": len(value) > evidence_max_chars,

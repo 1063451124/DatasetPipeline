@@ -74,11 +74,15 @@ def test_concurrent_registration(options):
 
 
 def _old_probe(paths, output):
-    source = Path(__file__).resolve().parents[1] / "repo-review" / "probe"
+    source = Path(os.environ.get("SCHEMA_PROBE_V2_PATH", Path(__file__).resolve().parents[1] / "probe")).resolve()
     if not (source / "schema_probe" / "scan.py").is_file():
-        pytest.fail("v2.3.5 checkout required at repo-review/probe for the shadow test")
+        pytest.fail(f"v2.3.5 checkout required at {source}")
     script = """
 import json,sys
+from pathlib import Path
+import schema_probe
+assert schema_probe.__version__ == "2.3.5"
+assert Path(schema_probe.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
 from schema_probe.scan import create_run,run_scan
 a=json.loads(sys.stdin.read())
 result=run_scan(create_run(a["paths"],a["output"],dataset_id="sample",id_inputs=[["id"]]))
@@ -86,7 +90,7 @@ print("RESULT="+result["report_path"])
 """
     env = os.environ.copy()
     env["PYTHONPATH"] = str(source)
-    process = subprocess.run([sys.executable, "-c", script],
+    process = subprocess.run([sys.executable, "-c", script, str(source)], cwd=source,
                              input=json.dumps({"paths": paths, "output": str(output)}),
                              text=True, capture_output=True, env=env, check=True)
     path = next(line[7:] for line in process.stdout.splitlines() if line.startswith("RESULT="))
@@ -211,7 +215,7 @@ def test_notebook_selection_and_background_task(options, tmp_path):
         time.sleep(0.05)
     state = poll_scan(task)
     assert not state["running"]
-    assert first["observation_id"] in state["log"]
+    assert first["observation_id"] == state["result"]["observation_id"]
 
 
 def test_cli_scan(options):
@@ -335,7 +339,7 @@ def test_notebook_start_scan_forwards_form(monkeypatch, tmp_path):
     assert args == ["scan", "/a.csv", "--output", str(tmp_path), "--dataset-name", "d",
                     "--catalog", "db", "--mode", "full", "--sample-percent", "17.5",
                     "--threads", "4", "--sniff-rows", "100", "--evidence-max-chars", "200",
-                    "--id-input", "a,b", "--id-input", "c", "--force-rescan"]
+                    "--id-input", '["a", "b"]', "--id-input", '["c"]', "--force-rescan"]
 
 
 def test_missing_cached_report_writes_recovery_marker(options):

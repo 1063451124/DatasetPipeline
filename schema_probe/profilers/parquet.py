@@ -7,10 +7,10 @@ from time import perf_counter
 
 import duckdb
 
-from schema_probe.models import FieldObservation, NestedObservation, NumericEnvelope, PartitionSummary
+from schema_probe.models import EvidenceItem, FieldObservation, NestedObservation, NumericEnvelope, PartitionSummary
 from schema_probe.profilers.common import evidence, ident, validate_args
 from schema_probe.profilers.csv import _profile_fields
-from schema_probe.profilers.nested import observe_json
+from schema_probe.profilers.nested import MAX_CELL_CHARS, observe_json
 
 
 def _logical(dtype) -> str:
@@ -56,11 +56,26 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
     name = ident(column)
     kind = _kind(dtype)
     finite = f" AND isfinite({name})" if kind == "float" else ""
-    row = connection.execute(
-        f"SELECT count(*), count({name}), min({name}) FILTER (WHERE {name} IS NOT NULL{finite}), "
-        f"max({name}) FILTER (WHERE {name} IS NOT NULL{finite}) FROM {relation}"
-    ).fetchone()
-    rows, present, low, high = row
+    is_blob = dtype.id in {"blob", "interval"}
+    if is_blob:
+        row = connection.execute(f"SELECT count(*), count({name}) FROM {relation}").fetchone()
+        rows, present = row
+        low = high = low_text = high_text = None
+    elif kind == "typed" and dtype.id == "timestamp_ns":
+        rows, present, low, high, low_text, high_text = connection.execute(
+            f"SELECT count(*), count({name}), epoch_ns(min({name})), epoch_ns(max({name})), "
+            f"CAST(min({name}) AS VARCHAR), CAST(max({name}) AS VARCHAR) FROM {relation}"
+        ).fetchone()
+    else:
+        minimum = f"min({name}) FILTER (WHERE {name} IS NOT NULL{finite})"
+        maximum = f"max({name}) FILTER (WHERE {name} IS NOT NULL{finite})"
+        if kind == "typed":
+            minimum = f"CAST({minimum} AS VARCHAR)"
+            maximum = f"CAST({maximum} AS VARCHAR)"
+        rows, present, low, high = connection.execute(
+            f"SELECT count(*), count({name}), {minimum}, {maximum} FROM {relation}"
+        ).fetchone()
+        low_text, high_text = low, high
     counts = {kind: present} if present else {}
     if rows - present:
         counts["strong_null_marker"] = rows - present
@@ -68,10 +83,10 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
                            native={"type": str(dtype), "kind": kind, "logical_type": _logical(dtype),
                                    "minimum": None, "maximum": None})
     if kind in {"integer", "decimal", "float", "typed"}:
-        for label, value in (("native_min", low), ("native_max", high)):
+        for label, value, text in (("native_min", low, low_text), ("native_max", high, high_text)):
             if value is not None:
                 metric = str(value) if isinstance(value, (Decimal, date, datetime, time)) else value
-                obs.evidence.append(evidence(value, kind, partition_id, label, metric, limit, native=True))
+                obs.evidence.append(evidence(text, kind, partition_id, label, metric, limit, native=True))
     if kind == "float":
         nonfinite = connection.execute(
             f"SELECT count(*) FROM {relation} WHERE {name} IS NOT NULL AND NOT isfinite({name})"
@@ -86,8 +101,15 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
             item.severity = "observation"
             obs.evidence.append(item)
     if kind in {"json_object", "map"} and present:
-        raw = connection.execute(f"SELECT to_json({name}) FROM {relation} WHERE {name} IS NOT NULL LIMIT 1").fetchone()[0]
-        obs.nested = observe_json(raw)
+        raw = connection.execute(
+            f"SELECT CASE WHEN length(to_json({name})) <= {MAX_CELL_CHARS} "
+            f"THEN to_json({name}) END FROM {relation} WHERE {name} IS NOT NULL LIMIT 1"
+        ).fetchone()[0]
+        if raw is None:
+            obs.nested.skipped_cells += 1
+            obs.nested.limited = True
+        else:
+            obs.nested = observe_json(raw)
     if kind == "boolean":
         obs.bool_true_count = connection.execute(f"SELECT count(*) FROM {relation} WHERE {name}").fetchone()[0]
         obs.bool_false_count = present - obs.bool_true_count
@@ -158,17 +180,27 @@ def _array(connection, relation: str, column: str, dtype, partition_id: str, lim
                                       "minimum": None, "maximum": None})
     element_type = dtype.children[0][1]
     if count:
-        raw = connection.execute(f"SELECT to_json({name}) FROM {relation} WHERE {name} IS NOT NULL LIMIT 1").fetchone()[0]
-        observe_json(raw, result.nested)
+        raw = connection.execute(
+            f"SELECT CASE WHEN length(to_json({name})) <= {MAX_CELL_CHARS} "
+            f"THEN to_json({name}) END FROM {relation} WHERE {name} IS NOT NULL LIMIT 1"
+        ).fetchone()[0]
+        if raw is None:
+            result.nested.skipped_cells += 1
+            result.nested.limited = True
+        else:
+            observe_json(raw, result.nested)
     if _kind(element_type) == "integer":
         _integer_array(connection, relation, name, result, partition_id, limit)
     for selector, length in (("min", low), ("max", high)):
         if length is not None:
-            value = connection.execute(
-                f"SELECT {name} FROM {relation} WHERE len({name}) = ? LIMIT 1", [length]
-            ).fetchone()[0]
-            result.evidence.append(evidence(value, "json_array", partition_id, f"array_length_{selector}",
-                                            length, limit, native=True))
+            text, original_length = connection.execute(
+                f"SELECT left(CAST({name} AS VARCHAR), ?), length(CAST({name} AS VARCHAR)) "
+                f"FROM {relation} WHERE len({name}) = ? LIMIT 1", [limit, length]
+            ).fetchone()
+            result.evidence.append(EvidenceItem(
+                text, "json_array", partition_id, original_length, len(text) < original_length,
+                [f"array_length_{selector}"], "boundary", length, "native_value_as_text",
+            ))
     return result
 
 
@@ -178,7 +210,10 @@ def _integer_array(connection, relation: str, name: str, result: FieldObservatio
     low, high, measured, min_witness, max_witness = connection.execute(f"""
         SELECT min(list_min({name})), max(list_max({name})),
                count(*) FILTER (WHERE list_min({name}) IS NOT NULL),
-               arg_min({name}, list_min({name})), arg_max({name}, list_max({name}))
+               arg_min(struct_pack(value := left(CAST({name} AS VARCHAR), {limit}),
+                                   original_length := length(CAST({name} AS VARCHAR))), list_min({name})),
+               arg_max(struct_pack(value := left(CAST({name} AS VARCHAR), {limit}),
+                                   original_length := length(CAST({name} AS VARCHAR))), list_max({name}))
         FROM {relation}
     """).fetchone()
     if measured:
@@ -189,8 +224,11 @@ def _integer_array(connection, relation: str, name: str, result: FieldObservatio
         witness = min_witness if low_width == width else max_witness
         result.nested.arrays_with_integers = measured
         result.nested.max_array_width = width
-        result.evidence.append(evidence(witness, "json_array", partition_id,
-                                        "array_integer_width", width, limit, native=True))
+        result.evidence.append(EvidenceItem(
+            witness["value"], "json_array", partition_id, witness["original_length"],
+            len(witness["value"]) < witness["original_length"], ["array_integer_width"],
+            "boundary", width, "native_value_as_text",
+        ))
 
 
 def profile_parquet_partition(connection, relation: str, columns: list[str], partition_id: str,

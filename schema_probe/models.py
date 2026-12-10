@@ -231,10 +231,12 @@ class ProbeReport:
             result["partitions"][index]["fields"] = {
                 name: _field_dict(item, partition=True) for name, item in partition.fields.items()
             }
-        return result
+        return _json_native(result)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProbeReport":
+        from .validation import validate_raw_report
+        validate_raw_report(data)
         value = dict(data)
         value["scan"] = ScanInfo(**value["scan"])
         value["source_files"] = [SourceFile(**item) for item in value["source_files"]]
@@ -263,6 +265,32 @@ def _parse_partition(data: dict[str, Any]) -> PartitionSummary:
     )
 
 
+
+def _json_native(value):
+    if isinstance(value, (tuple, list)):
+        return [_json_native(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _json_native(item) for key, item in value.items()}
+    return value
+
+
+def parse_checkpoint_partition(data: dict[str, Any]) -> PartitionSummary:
+    fields = {}
+    for name, field_data in data["fields"].items():
+        value = dict(field_data)
+        if value.get("numeric") is not None:
+            value["numeric"] = NumericEnvelope(**value["numeric"])
+        value["nested"] = NestedObservation(**value["nested"])
+        value["evidence"] = [EvidenceItem(**item) for item in value.get("evidence", [])]
+        if value.get("candidate") is not None:
+            value["candidate"] = CandidateType(**value["candidate"])
+        fields[name] = FieldObservation(**value)
+    return PartitionSummary(
+        partition_id=data["partition_id"], rows_profiled=data["rows_profiled"],
+        fields=fields, stages_seconds=data["stages_seconds"], type_counts=data["type_counts"],
+    )
+
+
 def validate_report(report: ProbeReport) -> list[str]:
     from .validation import validate_report as validate
 
@@ -270,8 +298,11 @@ def validate_report(report: ProbeReport) -> list[str]:
 
 
 def read_report(path: str | Path) -> ProbeReport:
+    def reject_constant(value):
+        raise ValueError(f"Invalid JSON constant: {value}")
+
     with open(path, encoding="utf-8") as stream:
-        report = ProbeReport.from_dict(json.load(stream))
+        report = ProbeReport.from_dict(json.load(stream, parse_constant=reject_constant))
     errors = validate_report(report)
     if errors:
         raise ValueError("; ".join(errors))
