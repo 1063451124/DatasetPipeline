@@ -88,8 +88,8 @@ def test_unmarked_old_jsonb_is_not_decoded():
 def test_parquet_varchar_json_types(tmp_path):
     import duckdb
     path = tmp_path/'source.parquet'
-    con = duckdb.connect()
-    con.execute("COPY (SELECT '{\"k\":1}'::VARCHAR AS obj, '[\"x\",\"y\"]'::VARCHAR AS arr, '[1,2]'::VARCHAR AS ints FROM range(5)) TO ? (FORMAT PARQUET)", [str(path)])
+    with duckdb.connect() as con:
+        con.sql("SELECT '{\"k\":1}'::VARCHAR AS obj, '[\"x\",\"y\"]'::VARCHAR AS arr, '[1,2]'::VARCHAR AS ints FROM range(5)").write_parquet(str(path))
     result = run_probe(str(path), tmp_path/'out', dataset_name='x', catalog=str(tmp_path/'db'))
     fields = json.loads(Path(result['report_path']).read_text())['fields']
     assert [fields[x]['candidate']['recommended_logical_type'] for x in ('obj', 'arr', 'ints')] == ['object<k:int8>', 'array<string>', 'array<int8>']
@@ -221,7 +221,7 @@ def test_quoted_json_key_with_angle_bracket_passes_audit(tmp_path, source_format
     else:
         with duckdb.connect() as con:
             con.execute('CREATE TABLE data AS SELECT ?::VARCHAR AS value FROM range(5)', [value])
-            con.execute('COPY data TO ? (FORMAT PARQUET)', [str(source)])
+            con.sql('SELECT * FROM data').write_parquet(str(source))
     result = run_probe(str(source), tmp_path / 'out', dataset_name='objects',
                        catalog=str(tmp_path / 'catalog.duckdb'))
     report_path = Path(result['report_path'])
