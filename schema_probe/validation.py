@@ -272,12 +272,13 @@ def _candidate(name: str, item: FieldObservation) -> list[str]:
     dtype, reason = candidate.recommended_logical_type, candidate.reason
     errors = []
     if isinstance(dtype, str):
-        widths = re.findall(r'(?<![\w])(?:u?int|float)(\d+)(?=[,>]|$)', dtype)
+        type_syntax = re.sub(r'"(?:\\.|[^"\\])*"', '""', dtype)
+        widths = re.findall(r'(?<![\w])(?:u?int|float)(\d+)(?=[,>]|$)', type_syntax)
         if any(width not in {"8", "16", "32", "64", "128"} for width in widths):
             errors.append(f"{name}: invalid candidate type")
-        primitives = {"string", "boolean", "json", "integer_text", "unknown", "date", "time", "timestamp", "uuid", "interval", "blob"}
+        primitives = {"string", "boolean", "json", "integer_text", "numeric_text", "unknown", "date", "time", "timestamp", "uuid", "interval", "blob"}
         scalar_number = re.fullmatch(r'(?:u?int(?:8|16|32|64|128)|float(?:32|64))', dtype)
-        nested = dtype.startswith(("array<", "object<", "map<")) and dtype.endswith(">") and dtype.count("<") == dtype.count(">")
+        nested = type_syntax.startswith(("array<", "object<", "map<")) and type_syntax.endswith(">") and type_syntax.count("<") == type_syntax.count(">")
         decimal_type = re.fullmatch(r'decimal\([1-9]\d*,\d+\)', dtype)
         if (not scalar_number and dtype not in primitives and not nested and not decimal_type
                 and not (item.native and dtype == item.native.get("logical_type"))):
