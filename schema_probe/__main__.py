@@ -49,7 +49,7 @@ def main(argv=None):
         try:
             read_report(args.report)
             errors = []
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
             errors = [str(error)]
         print(json.dumps({"valid": not errors, "errors": errors}, ensure_ascii=False))
         return int(bool(errors))

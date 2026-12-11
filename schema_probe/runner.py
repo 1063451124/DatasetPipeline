@@ -11,7 +11,7 @@ from time import perf_counter
 from pathlib import Path
 import tempfile
 import sys
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import duckdb
 from filelock import FileLock
@@ -26,7 +26,21 @@ from .source import (PreparedInputs, compute_edge_sha256, compute_sha256, conten
                      prepare_files, resolve_files, snapshot_fingerprint, source_relation,
                      verify_file_snapshots)
 
-ENGINE_VERSION = "3.0.0"
+ENGINE_VERSION = "3.1.0"
+
+
+def _recovery_path(root: Path, observation_id: str) -> Path:
+    try:
+        if str(UUID(observation_id)) != observation_id:
+            raise ValueError("non-canonical UUID")
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ValueError("Invalid observation ID for recovery") from error
+    restore_root = root / "restored"
+    path = restore_root / observation_id / "probe_report.json"
+    if (restore_root.resolve() != restore_root or path.parent.resolve() != path.parent
+            or not path.resolve().is_relative_to(restore_root)):
+        raise ValueError("Recovery path escapes output directory")
+    return path
 
 
 
@@ -268,7 +282,7 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
                         "source_id": report.source_id, "reused": True, "input_binding": binding,
                         "publish_seconds": 0.0, "total_seconds": perf_counter() - started_perf}
             restore_started = perf_counter()
-            path = root / "restored" / previous.observation_id / "probe_report.json"
+            path = _recovery_path(root, previous.observation_id)
             if not _valid_cached_file(path, previous):
                 _atomic_json(path.parent / "inputs.json",
                              {"content_fingerprint": content_id, "params_fingerprint": params_id})
@@ -316,6 +330,7 @@ def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
                 print(f"START {snapshot.partition_id}", file=sys.stderr, flush=True)
                 verify_file_snapshots((snapshot,))
                 part = _scan_partition(connection, inputs, index, mode, percent, limit)
+                verify_file_snapshots((snapshot,))
                 _atomic_json(path, {"checkpoint_version": 1, "partition_id": snapshot.partition_id,
                                     "content_fingerprint": content_id, "params_fingerprint": params_id,
                                     "engine_version": ENGINE_VERSION, "partition": asdict(part)})

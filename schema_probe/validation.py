@@ -1,5 +1,6 @@
 """Validate cross-field invariants in schema-probe v5 reports."""
 import math
+import re
 import types
 import typing
 from dataclasses import fields, is_dataclass
@@ -75,6 +76,8 @@ def _raw_field(value, path, partition=False):
         _dataclass_scalars(value["numeric"], NumericEnvelope, f"{path}.numeric")
         if value["numeric"].get("coverage") is not None:
             _object(value["numeric"]["coverage"], f"{path}.numeric.coverage", ("observed", "measured", "complete"))
+            if type(value["numeric"]["coverage"]["complete"]) is not bool:
+                raise ValueError(f"{path}.numeric.coverage.complete must be boolean")
     if not partition:
         _typed(value["evidence"], list, f"{path}.evidence")
         for evidence in value["evidence"]:
@@ -130,8 +133,20 @@ def validate_raw_report(data):
             if any(not isinstance(x, str) for x in group):
                 raise ValueError("ID columns must be strings")
         for item in check["checks"]:
-            _object(item, "duplicate check", ("columns", "eligible_rows", "missing_input_rows", "duplicate_values", "duplicate_rows", "excess_rows"))
+            _object(item, "duplicate check", ("columns", "eligible_rows", "missing_input_rows", "duplicate_values", "duplicate_rows", "excess_rows", "examples"))
             _typed(item["columns"], list, "duplicate check columns")
+            _typed(item["examples"], list, "duplicate check examples")
+            for example in item["examples"]:
+                _object(example, "duplicate example", ("values", "frequency", "first_part", "last_part"))
+                _typed(example["values"], list, "duplicate example values")
+                if len(example["values"]) != len(item["columns"]) or type(example["frequency"]) is not int or example["frequency"] < 2:
+                    raise ValueError("Invalid duplicate example")
+                if not isinstance(example["first_part"], str) or not isinstance(example["last_part"], str):
+                    raise ValueError("Invalid duplicate example partition")
+                for sample in example["values"]:
+                    _object(sample, "duplicate example value", ("value", "original_length"))
+                    if not isinstance(sample["value"], str) or type(sample["original_length"]) is not int or sample["original_length"] < len(sample["value"]):
+                        raise ValueError("Invalid duplicate example value")
             if any(not isinstance(name, str) for name in item["columns"]):
                 raise ValueError("duplicate check columns must be strings")
 
@@ -154,6 +169,9 @@ def _duplicate_checks(report):
                 min(e, m, v, d, x) < 0 or e + m != report.scan.rows_profiled or
                 not v <= d <= e or x != d - v or (v and d < 2 * v) or (not v and d)):
                 errors.append("Invalid ID duplicate counts")
+            examples = check["examples"]
+            if not isinstance(examples, list) or len(examples) > min(3, v):
+                errors.append("Invalid ID duplicate examples")
         except (KeyError, TypeError, ValueError):
             errors.append("Invalid ID duplicate check")
     if len(actual) != len(expected) or set(actual) != expected:
@@ -165,7 +183,7 @@ def _timings(report):
     values = [report.scan.attempt_seconds, *report.scan.stages_seconds.values()]
     for part in report.partitions:
         values.extend(part.stages_seconds.values())
-    return all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in values)
+    return all(type(value) in (int, float) and 0 <= value <= 1e100 and math.isfinite(value) for value in values)
 
 
 def _review(name: str, field: FieldObservation) -> list[str]:
@@ -198,7 +216,7 @@ def _numeric(name: str, item: FieldObservation) -> list[str]:
     if type(measured) is not int or not 0 <= measured <= expected or coverage.get("observed") != expected:
         errors.append(f"{name}: invalid numeric coverage")
     complete = expected > 0 and measured == expected and numeric.unbounded_exponent_count == 0
-    if measured != numeric.observed_numeric or coverage.get("complete") != complete:
+    if measured != numeric.observed_numeric or type(coverage.get("complete")) is not bool or coverage.get("complete") != complete:
         errors.append(f"{name}: inconsistent numeric coverage")
     if not complete and (numeric.exact_integer_digits_max is not None or numeric.exact_fraction_digits_max is not None):
         errors.append(f"{name}: exact precision requires complete coverage")
@@ -253,6 +271,17 @@ def _candidate(name: str, item: FieldObservation) -> list[str]:
     status, count = candidate.status, candidate.incompatible_count
     dtype, reason = candidate.recommended_logical_type, candidate.reason
     errors = []
+    if isinstance(dtype, str):
+        widths = re.findall(r'(?<![\w])(?:u?int|float)(\d+)(?=[,>]|$)', dtype)
+        if any(width not in {"8", "16", "32", "64", "128"} for width in widths):
+            errors.append(f"{name}: invalid candidate type")
+        primitives = {"string", "boolean", "json", "integer_text", "unknown", "date", "time", "timestamp", "uuid", "interval", "blob"}
+        scalar_number = re.fullmatch(r'(?:u?int(?:8|16|32|64|128)|float(?:32|64))', dtype)
+        nested = dtype.startswith(("array<", "object<", "map<")) and dtype.endswith(">") and dtype.count("<") == dtype.count(">")
+        decimal_type = re.fullmatch(r'decimal\([1-9]\d*,\d+\)', dtype)
+        if (not scalar_number and dtype not in primitives and not nested and not decimal_type
+                and not (item.native and dtype == item.native.get("logical_type"))):
+            errors.append(f"{name}: invalid candidate type")
     if (status not in {"candidate", "conflict", "ambiguous", "unknown"}
             or (dtype is not None and (not isinstance(dtype, str) or not dtype.strip()))
             or (reason is not None and (not isinstance(reason, str) or not reason.strip()))
@@ -309,6 +338,14 @@ def validate_report(report: ProbeReport) -> list[str]:
     if not _timings(report):
         errors.append("Timings must be finite nonnegative numbers")
     errors.extend(_duplicate_checks(report))
+    if report.scan.mode == "sample" and report.id_duplicate_check is not None:
+        errors.append("Sample reports cannot include ID duplicate checks")
+    for part in report.partitions:
+        if set(part.type_counts) != set(report.columns) or any(
+            any(type(count) is not int or count <= 0 for count in counts.values()) or sum(counts.values()) != part.rows_profiled
+            for counts in part.type_counts.values()
+        ):
+            errors.append(f"{part.partition_id}: partition counts do not match rows")
     if any(set(part.fields) != set(report.columns) for part in report.partitions):
         errors.append("Partition fields differ from columns")
     if report.report_schema_version != 5 or report.scan.profile_model != "shared_tokens":

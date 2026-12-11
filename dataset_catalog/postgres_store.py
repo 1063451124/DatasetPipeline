@@ -19,34 +19,49 @@ from .models import ProbeObservation, SourceDataset
 
 T = TypeVar("T")
 _TAG = "__dataset_catalog_jsonb__"
+_ENVELOPE = "__dataset_catalog_jsonb_envelope__"
 
 
-def _encode_jsonb(value: Any) -> Any:
+def _encode_inner(value: Any) -> Any:
     if isinstance(value, str):
         if "\x00" in value:
             return {_TAG: ["string", base64.b64encode(value.encode("utf-8")).decode("ascii")]}
         return value
     if isinstance(value, list):
-        return [_encode_jsonb(item) for item in value]
+        return [_encode_inner(item) for item in value]
     if isinstance(value, dict):
         if _TAG in value or any("\x00" in key for key in value):
-            return {_TAG: ["dict", [[_encode_jsonb(k), _encode_jsonb(v)] for k, v in value.items()]]}
-        return {key: _encode_jsonb(item) for key, item in value.items()}
+            return {_TAG: ["dict", [[_encode_inner(k), _encode_inner(v)] for k, v in value.items()]]}
+        return {key: _encode_inner(item) for key, item in value.items()}
     return value
 
 
-def _decode_jsonb(value: Any) -> Any:
+def _decode_inner(value: Any) -> Any:
     if isinstance(value, list):
-        return [_decode_jsonb(item) for item in value]
+        return [_decode_inner(item) for item in value]
     if isinstance(value, dict):
         if set(value) == {_TAG}:
             kind, data = value[_TAG]
             if kind == "string":
                 return base64.b64decode(data).decode("utf-8")
             if kind == "dict":
-                return {_decode_jsonb(k): _decode_jsonb(v) for k, v in data}
+                return {_decode_inner(k): _decode_inner(v) for k, v in data}
             raise ValueError("Unknown JSONB encoding tag")
-        return {key: _decode_jsonb(item) for key, item in value.items()}
+        return {key: _decode_inner(item) for key, item in value.items()}
+    return value
+
+
+def _encode_jsonb(value: Any) -> Any:
+    encoded = _encode_inner(value)
+    if encoded != value or (isinstance(value, dict) and _ENVELOPE in value):
+        return {_ENVELOPE: 1, "payload": encoded}
+    return value
+
+
+def _decode_jsonb(value: Any) -> Any:
+    if (isinstance(value, dict) and set(value) == {_ENVELOPE, "payload"}
+            and type(value[_ENVELOPE]) is int and value[_ENVELOPE] == 1):
+        return _decode_inner(value["payload"])
     return value
 
 
@@ -119,13 +134,13 @@ class PostgresCatalog:
 
     def find_dataset_by_snapshot(self, snapshot_fingerprint: str) -> SourceDataset | None:
         def find(connection: Any) -> SourceDataset | None:
-            row = connection.execute(
+            rows = connection.execute(
                 f"SELECT {SOURCE_COLUMNS} FROM metadata.source_datasets "
                 "WHERE snapshot_fingerprint = %s "
-                "ORDER BY created_at DESC, source_id DESC LIMIT 1",
+                "ORDER BY created_at DESC, source_id DESC LIMIT 2",
                 [snapshot_fingerprint],
-            ).fetchone()
-            return _source(_decode_row(row, 6))
+            ).fetchall()
+            return _source(_decode_row(rows[0], 6)) if len(rows) == 1 else None
 
         return self._run(find)
 
