@@ -185,3 +185,49 @@ def test_excel_nul_in_field_name_is_reversibly_mapped(setup, tmp_path):
     book.close()
     output, _ = import_review_xlsx(report, excel.read_bytes())
     assert json.loads(output.read_text())['fields'][new]['description'] == 'updated'
+
+
+def test_scientific_small_values_recommend_numeric_text_and_pass_audit(tmp_path):
+    import csv
+
+    source = tmp_path / 'small.csv'
+    with source.open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['value'])
+        writer.writerows([[f'{value}e-40'] for value in range(1, 6)])
+    result = run_probe(str(source), tmp_path / 'out', dataset_name='small',
+                       catalog=str(tmp_path / 'catalog.duckdb'))
+    report_path = Path(result['report_path'])
+    report = json.loads(report_path.read_text(encoding='utf-8'))
+    assert report['fields']['value']['candidate']['recommended_logical_type'] == 'numeric_text'
+    audit = subprocess.run([sys.executable, '-m', 'schema_probe', 'audit', str(report_path)],
+                           text=True, capture_output=True)
+    assert audit.returncode == 0, audit.stderr
+    assert json.loads(audit.stdout)['valid'] is True
+
+
+@pytest.mark.parametrize('source_format', ['csv', 'parquet'])
+def test_quoted_json_key_with_angle_bracket_passes_audit(tmp_path, source_format):
+    import csv
+    import duckdb
+
+    source = tmp_path / f'objects.{source_format}'
+    value = '{"粒径<10μm": 0.42}'
+    if source_format == 'csv':
+        with source.open('w', encoding='utf-8', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(['value'])
+            writer.writerows([[value]] * 5)
+    else:
+        with duckdb.connect() as con:
+            con.execute('CREATE TABLE data AS SELECT ?::VARCHAR AS value FROM range(5)', [value])
+            con.execute('COPY data TO ? (FORMAT PARQUET)', [str(source)])
+    result = run_probe(str(source), tmp_path / 'out', dataset_name='objects',
+                       catalog=str(tmp_path / 'catalog.duckdb'))
+    report_path = Path(result['report_path'])
+    report = json.loads(report_path.read_text(encoding='utf-8'))
+    assert report['fields']['value']['candidate']['recommended_logical_type'] == 'object<"粒径<10μm":float64>'
+    audit = subprocess.run([sys.executable, '-m', 'schema_probe', 'audit', str(report_path)],
+                           text=True, capture_output=True)
+    assert audit.returncode == 0, audit.stderr
+    assert json.loads(audit.stdout)['valid'] is True
