@@ -188,15 +188,15 @@ class DuckDBCatalog:
         )
 
     def find_dataset_by_snapshot(self, snapshot_fingerprint: str) -> SourceDataset | None:
-        return self._run(
-            lambda connection: _source(connection.execute(
+        def find(connection):
+            rows = connection.execute(
                 f"SELECT {SOURCE_COLUMNS} FROM metadata.source_datasets "
                 "WHERE snapshot_fingerprint = ? "
-                "ORDER BY created_at DESC, source_id DESC LIMIT 1",
+                "ORDER BY created_at DESC, source_id DESC LIMIT 2",
                 [snapshot_fingerprint],
-            ).fetchone()),
-            write=False,
-        )
+            ).fetchall()
+            return _source(rows[0]) if len(rows) == 1 else None
+        return self._run(find, write=False)
 
     def save_observation(self, obs: ProbeObservation) -> None:
         def save(connection: Any) -> None:

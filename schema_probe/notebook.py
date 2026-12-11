@@ -92,6 +92,10 @@ async def _monitor(task, status, jupyter_root, current, generation):
     if generation != current["generation"]:
         return
     with status:
+        if "form_snapshot" in current and current["form_snapshot"]() != current.get("snapshot"):
+            current["report"] = None
+            print("表单已更改，请重新检查或扫描")
+            return
         if state["returncode"] != 0:
             print(f"扫描失败，退出码 {state['returncode']}")
             return
@@ -124,6 +128,21 @@ def notebook_ui(output_root: str | Path, *, dataset_name: str, catalog: str,
     upload = widgets.FileUpload(description="上传回填 Excel", accept=".xlsx", multiple=False)
     current = {"report": None, "generation": 0}
 
+    def form_snapshot():
+        return tuple(widget.value for widget in (selection, mode, percent, ids, threads, sniff, limit, force))
+
+    current["form_snapshot"] = form_snapshot
+
+    def report_ready():
+        if current.get("snapshot") != form_snapshot():
+            current["report"] = None
+            print("表单已更改，请重新检查或扫描")
+            return False
+        if not current["report"]:
+            print("请先选择或生成报告")
+            return False
+        return True
+
     def parameters():
         groups = [parse_id_group(line) for line in ids.value.splitlines() if line.strip()]
         return {"mode": mode.value, "sample_percent": percent.value, "id_inputs": groups,
@@ -134,6 +153,7 @@ def notebook_ui(output_root: str | Path, *, dataset_name: str, catalog: str,
         from .runner import _valid_cached_file
         current["generation"] += 1
         current["report"] = None
+        current["snapshot"] = form_snapshot()
         paths = [line.strip() for line in selection.value.splitlines() if line.strip()]
         with status:
             status.clear_output()
@@ -156,6 +176,7 @@ def notebook_ui(output_root: str | Path, *, dataset_name: str, catalog: str,
     def on_run(_):
         current["generation"] += 1
         current["report"] = None
+        current["snapshot"] = form_snapshot()
         generation = current["generation"]
         paths = [line.strip() for line in selection.value.splitlines() if line.strip()]
         if paths:
@@ -167,15 +188,13 @@ def notebook_ui(output_root: str | Path, *, dataset_name: str, catalog: str,
 
     def on_export(_):
         with status:
-            if not current["report"]:
-                print("请先选择或生成报告")
+            if not report_ready():
                 return
             print(f"Excel：{export_review_xlsx(current['report'])}")
 
     def on_upload(change):
         with status:
-            if not current["report"]:
-                print("请先选择或生成报告")
+            if not report_ready():
                 return
             for file in change["new"]:
                 output, count = import_review_xlsx(current["report"], bytes(file["content"]))

@@ -188,7 +188,7 @@ def _recommend(name: str, counts: Counter, risks: Counter, numeric: NumericEnvel
         array_type = integer_array_type(counts, nested) if family == "array" else None
         if array_type:
             dtype = array_type
-        elif native and (family == "object" or family == "array"):
+        elif native and native.get("kind") == {"object": "json_object", "array": "array"}[family]:
             dtype = native["logical_type"]
         else:
             dtype = _nested_type(nested, family)

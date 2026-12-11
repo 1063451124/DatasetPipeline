@@ -56,8 +56,9 @@ def test_registration_returns_original_record(catalog, dataset):
     assert catalog.find_dataset(dataset.content_fingerprint) == dataset
 
 
-def test_snapshot_lookup_selects_latest(catalog, dataset):
+def test_snapshot_lookup_rejects_ambiguous_content(catalog, dataset):
     catalog.register_dataset(dataset)
+    assert catalog.find_dataset_by_snapshot("snapshot-1") == dataset
     latest = replace(
         dataset,
         source_id="source-2",
@@ -65,7 +66,7 @@ def test_snapshot_lookup_selects_latest(catalog, dataset):
         created_at=dataset.created_at + timedelta(seconds=1),
     )
     catalog.register_dataset(latest)
-    assert catalog.find_dataset_by_snapshot("snapshot-1") == latest
+    assert catalog.find_dataset_by_snapshot("snapshot-1") is None
     assert catalog.find_dataset_by_snapshot("missing") is None
 
 

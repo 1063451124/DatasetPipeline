@@ -56,7 +56,7 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
     name = ident(column)
     kind = _kind(dtype)
     finite = f" AND isfinite({name})" if kind == "float" else ""
-    is_blob = dtype.id in {"blob", "interval"}
+    is_blob = dtype.id in {"blob", "interval"} or kind in {"json_object", "map"}
     if is_blob:
         row = connection.execute(f"SELECT count(*), count({name}) FROM {relation}").fetchone()
         rows, present = row

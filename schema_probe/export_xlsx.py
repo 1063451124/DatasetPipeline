@@ -11,8 +11,21 @@ from .models import read_report, validate_report
 from .runner import _atomic_json
 
 
+def _xml_text(value: str) -> str:
+    result = []
+    for char in value:
+        code = ord(char)
+        if char == "\\":
+            result.append("\\\\")
+        elif code in (9, 10, 13) or 0x20 <= code <= 0xD7FF or 0xE000 <= code <= 0xFFFD or 0x10000 <= code <= 0x10FFFF:
+            result.append(char)
+        else:
+            result.append(f"\\u{code:04x}")
+    return "".join(result)
+
+
 def _append(sheet, values):
-    sheet.append(values)
+    sheet.append([_xml_text(value) if isinstance(value, str) else value for value in values])
     for cell, value in zip(sheet[sheet.max_row], values):
         if isinstance(value, str):
             cell.data_type = "s"
@@ -53,6 +66,7 @@ def export_review_xlsx(report_path: str | Path, output_path: str | Path | None =
     _append(info, ["项目", "内容"])
     _append(info, ["观察编号", report.observation_id])
     _append(info, ["数据集", report.dataset_id])
+    _append(info, ["字符提示", "XML 不支持的字符使用 \\uXXXX 转义，反斜杠显示为双反斜杠。"])
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -81,17 +95,21 @@ def import_review_xlsx(report_path: str | Path, content: bytes,
             raise ValueError("Missing or duplicate field headers")
         name_index, description_index = headers.index("字段"), headers.index("字段描述")
         descriptions = {}
+        original_names = {_xml_text(name): name for name in report.columns}
         for row in sheet.iter_rows(min_row=2):
             name, description = row[name_index], row[description_index]
             if name.value is None and description.value is None:
                 continue
             if name.data_type in {"f", "e"} or description.data_type in {"f", "e"}:
                 raise ValueError("Field names and descriptions must be plain text")
-            if not isinstance(name.value, str) or name.value in descriptions:
+            original_name = original_names.get(name.value)
+            if not isinstance(name.value, str) or original_name is None or original_name in descriptions:
                 raise ValueError("Invalid or duplicate field name")
             if description.value is not None and not isinstance(description.value, str):
                 raise ValueError("Description must be text")
-            descriptions[name.value] = (description.value or "").strip()
+            entered = (description.value or "").strip()
+            previous = report.fields[original_name].description or ""
+            descriptions[original_name] = previous if entered == _xml_text(previous).strip() else entered
     finally:
         workbook.close()
     if set(descriptions) != set(report.columns):
