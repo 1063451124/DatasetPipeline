@@ -4,10 +4,7 @@
 
 ## Install
 
-Schema Probe 3.1.1 supports two deployment lines:
-
-- Python 3.10–3.11 with DuckDB 1.3.2 or newer and below 2.0. The production deployment is pinned to CPython 3.10.22 and DuckDB 1.5.6.
-- Python 3.12 or newer with DuckDB 2.0 or newer.
+Schema Probe 3.1.1 supports Python 3.10 with DuckDB 1.3.2 or newer and below 2.0. The production deployment is pinned to CPython 3.10.22 and DuckDB 1.5.6.
 
 Install from this directory using the intended Python interpreter:
 
@@ -15,9 +12,9 @@ Install from this directory using the intended Python interpreter:
 python -m pip install .
 ```
 
-The Python-version-specific DuckDB requirement and other dependencies, including `pytz`, are declared in `pyproject.toml`.
+The DuckDB requirement and other dependencies, including `pytz`, are declared in `pyproject.toml`.
 
-For offline installation, prepare a wheelhouse on a controlled build machine containing the project wheel and all compatible dependency wheels. For the Python 3.10 production line, include DuckDB 1.5.6. Transfer the wheelhouse and install without network access:
+For offline installation, prepare a wheelhouse on a controlled build machine containing the project wheel and all compatible dependency wheels, including DuckDB 1.5.6. Transfer the wheelhouse and install without network access:
 
 ```sh
 python -m pip install --no-index --find-links=/path/to/wheelhouse \
