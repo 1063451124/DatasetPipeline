@@ -4,13 +4,25 @@
 
 ## Install
 
-Use Python 3.12 or newer and install the project from this directory:
+Schema Probe 3.1.1 supports Python 3.10 with DuckDB 1.3.2 or newer and below 2.0. The production deployment is pinned to CPython 3.10.22 and DuckDB 1.5.6.
+
+Install from this directory using the intended Python interpreter:
 
 ```sh
 python -m pip install .
 ```
 
-DuckDB 2.0 or newer and the remaining runtime dependencies are installed from `pyproject.toml`.
+The DuckDB requirement and other dependencies, including `pytz`, are declared in `pyproject.toml`.
+
+For offline installation, prepare a wheelhouse on a controlled build machine containing the project wheel and all compatible dependency wheels, including DuckDB 1.5.6. Transfer the wheelhouse and install without network access:
+
+```sh
+python -m pip install --no-index --find-links=/path/to/wheelhouse \
+  dataset-pipeline-probe==3.1.1 'duckdb==1.5.6'
+python -m pip check
+```
+
+Before reusing an existing DuckDB catalog, verify its creation version and storage format. If it was created by DuckDB 2.0.1 using its default newer format, stop writers and back it up. Using a version that can read the original, copy both metadata tables into a new file in a compatible format. On the copy, verify record counts, IDs, JSON values and timestamps with time zones before switching. A new independent catalog created with DuckDB 1.x can use the normal initialization flow.
 
 ## Command line
 

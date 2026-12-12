@@ -2,7 +2,7 @@ from typing import Any, Callable, TypeVar
 import base64
 import json
 
-from .duckdb_store import (
+from ._store_common import (
     INDEXES,
     OBSERVATION_COLUMNS,
     OBSERVATION_TABLE,

@@ -2,5 +2,5 @@
 from .models import read_report, validate_report
 from .runner import run_probe
 
-__version__ = "3.1.0"
+__version__ = "3.1.1"
 __all__ = ["__version__", "run_probe", "read_report", "validate_report"]
