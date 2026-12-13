@@ -100,7 +100,8 @@ def _csv(lines, parser):
         params.update(quoting=csv.QUOTE_NONE)
     if escape and escape != quote:
         params["escapechar"] = escape
-        lines = _protect(lines, parser["delimiter"], quote, escape)
+        if quote:
+            lines = _protect(lines, parser["delimiter"], quote, escape)
     return csv.reader(lines, **params)
 
 
@@ -129,12 +130,30 @@ def _arrow_value(scalar, pa):
     return scalar.as_py()
 
 
+def _requires_arrow_values(dtype, pa):
+    """List wrappers inherit the leaf's precision and key handling requirements."""
+    t = pa.types
+    while t.is_list(dtype) or t.is_large_list(dtype) or t.is_fixed_size_list(dtype):
+        dtype = dtype.value_type
+    return t.is_temporal(dtype) or t.is_map(dtype) or t.is_struct(dtype)
+
+
 def _materialize(batch, columns):
     import pyarrow as pa
 
-    arrays = [(name, batch.column(name)) for name in columns]
-    for i in range(batch.num_rows):
-        yield {name: _arrow_value(col[i], pa) for name, col in arrays}
+    arrays = []
+    for name in columns:
+        col = batch.column(name)
+        if _requires_arrow_values(col.type, pa):
+            arrays.append(_arrow_value(value, pa) for value in col)
+        else:
+            arrays.append(col.to_pylist())
+    if not arrays:
+        for _ in range(batch.num_rows):
+            yield {}
+        return
+    for values in zip(*arrays, strict=True):
+        yield dict(zip(columns, values))
 
 
 class SourceReader:

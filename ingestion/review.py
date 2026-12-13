@@ -117,7 +117,8 @@ def _validate_members(item, pg):
             type(m.get("nullable", True)) is bool and m.get("missing", "error") in ("omit", "null", "error"),
             "Invalid member policy",
         )
-        if "type" in m or "time_policy" in m:
+        _require("time_policy" not in m or "type" in m, "Member time_policy requires an explicit type")
+        if "type" in m:
             projection_type(m, pg)
     member_tree(members)
 
@@ -239,15 +240,16 @@ def normalize(draft, python_file=None, *, namespace=None):
 
 
 def validate_draft(draft, *, python_file=None) -> Validation:
-    try:
-        rules = normalize(draft, python_file)
-    except (ValueError, KeyError, TypeError, OSError) as exc:
-        return Validation((str(exc),))
-    draft.functions = (rules["functions"] or {}).get("source", "")
+    # Probe warnings remain useful before the target and primary key have been filled in.
     facts = draft.inspection.fields
     warnings = [name for name, f in facts.items()
                 if (f.get("candidate") or {}).get("status") != "candidate" or (f.get("nested") or {}).get("limited")
                 or f.get("numeric") or any(f.get("risk_counts", {}).values())]
+    try:
+        rules = normalize(draft, python_file)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        return Validation((str(exc),), warnings=tuple(warnings))
+    draft.functions = (rules["functions"] or {}).get("source", "")
     return Validation(warnings=tuple(warnings))
 
 

@@ -266,11 +266,14 @@ class _Panel:
                 data = self.service.inspect_observation(obs, overrides=json.loads(overrides))
             else:
                 data = self.service.inspect_probe(report, overrides=json.loads(overrides))
-            return self.service.build_draft(data, target, based_on_plan_id=parent or None)
+            draft = self.service.build_draft(data, target, based_on_plan_id=parent or None)
+            validation = self.service.validate_draft(draft)
+            return draft, validation.warnings
 
         self._dispatch(button, load, self._loaded)
 
-    def _loaded(self, draft):
+    def _loaded(self, result):
+        draft, warnings = result
         self.draft = draft
         i = draft.inspection
         parts = i.binding["partitions"]
@@ -278,6 +281,8 @@ class _Panel:
         self.summary.value = _pre(
             _text(info + [[(p["partition_id"], p["original_path"], p["path"]) for p in parts]])
         )
+        if warnings:
+            self.summary.value += _pre("请复核字段建议：" + "、".join(warnings))
         if i.mode == "sample":
             self.summary.value += "Sample 只读浏览与预览，不能审批"
         self.muting = True
@@ -334,7 +339,8 @@ class _Panel:
             parent = json.loads(self.parent.value) if move else None
             if move and not isinstance(parent, list):
                 raise ValueError("父路径必须为数组")
-            self.draft = self.service.edit_fields(self.draft, indices, changes=changes, parent=parent)
+            draft = replace(self.draft, target=self._target())
+            self.draft = self.service.edit_fields(draft, indices, changes=changes, parent=parent)
         except (ValueError, KeyError, TypeError) as exc:
             self.status.value = _pre(str(exc))
             return

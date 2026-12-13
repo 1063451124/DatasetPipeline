@@ -143,8 +143,6 @@ class State:
         if self.status not in ACTIVE or self.pause_requested:
             return self
         self._check(revision, self.owner_id)
-        if self.status == Status.RETRY_WAIT and not self.counts.pending_rows:
-            return self._stop(Status.PAUSED, "USER")
         return self._change(pause_requested=True)
 
     def _stop(self, status, reason, **changes):
@@ -162,8 +160,6 @@ class State:
             return self._stop(Status.NEEDS_REVIEW, reason, verify_pending=True)
         if reason != "TRANSIENT":
             return self._stop(Status.FAILED, reason)
-        if self.pause_requested and not self.counts.pending_rows:
-            return self._stop(Status.PAUSED, "USER")
         if self.consecutive >= len(DELAYS):
             return self._stop(Status.FAILED, "RETRY_EXHAUSTED")
         return self._change(
@@ -176,9 +172,11 @@ class State:
 
     def wake(self, revision, owner, *, now):
         self._check(revision, owner)
-        if self.status != Status.RETRY_WAIT or now < self.retry_at:
+        if self.status != Status.RETRY_WAIT or (not self.pause_requested and now < self.retry_at):
             raise ValueError("Retry not due")
-        return self._change(status=Status.RUNNING, reason="RETRY", retry_at=None)
+        # An early wake lets the owner finish publication, never authorizes another batch.
+        reason = self.reason if self.pause_requested else "RETRY"
+        return self._change(status=Status.RUNNING, reason=reason, retry_at=None)
 
     def admit(self, revision, owner, rows):
         self._check(revision, owner)

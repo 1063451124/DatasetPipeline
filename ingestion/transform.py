@@ -46,7 +46,7 @@ def _number(value, places):
     result = float(number)
     if not math.isfinite(result) or (not result and number):
         raise ValueError("Unrepresentable float")
-    return result
+    return 0.0 if result == 0 else result
 
 
 def scalar(value, rule, path, pg):

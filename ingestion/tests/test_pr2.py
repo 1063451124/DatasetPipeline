@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import json
+import math
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 
@@ -160,6 +161,8 @@ def test_f03_scalars_and_keys():
     )
     x = f(row("-1.239", id="001", flag="TrUe"))
     assert x.document == {"_id": "001", "items": -1.23, "a.b": "-1.239", "a": {"b": True}, "run_id": None}
+    zero = f(row("-0.001", id="001", flag="0")).document["items"]
+    assert zero == 0.0 and math.copysign(1, zero) == 1
     assert f(row(" \u00a0\\N ", id="001", flag="0")).document["items"] is None
     assert f(row("0", id=" ", flag="false")).error.path == ("_id",)
     assert f(row("NaN", id="z", flag="false")).error
@@ -426,7 +429,22 @@ def test_f10_backoff():
     progressed = progressed.settle(progressed.revision, "w", inserted=2)
     assert progressed.retries == 5 and progressed.consecutive == 0 and progressed.remaining() == 998
     retry = progressed.fail(progressed.revision, "w", "TRANSIENT", now=now)
-    assert retry.retry_at == now + 5 and retry.pause(retry.revision).status == Status.PAUSED
+    assert retry.retry_at == now + 5
+    requested = retry.pause(retry.revision)
+    assert requested.status == Status.RETRY_WAIT and requested.pause_requested
+    assert requested.owner_id == "w" and requested.retry_at == retry.retry_at
+    assert requested.boundary(requested.revision, "w", published=True) == requested
+    with pytest.raises(ValueError):
+        requested.wake(retry.revision, "w", now=now)
+    with pytest.raises(ValueError):
+        requested.wake(requested.revision, "other", now=now)
+    awake = requested.wake(requested.revision, "w", now=now)
+    assert awake.status == Status.RUNNING and awake.owner_id == "w" and awake.pause_requested
+    assert awake.retry_at is None and awake.remaining() == 0
+    assert (awake.retries, awake.consecutive) == (retry.retries, retry.consecutive)
+    assert awake.boundary(awake.revision, "w", published=False) == awake
+    paused = awake.boundary(awake.revision, "w", published=True)
+    assert (paused.status, paused.reason, paused.owner_id) == (Status.PAUSED, "USER", None)
     assert s.settle(s.revision, "w", part_finished=True).consecutive == 0
 
 
@@ -763,3 +781,117 @@ def test_f12_invalid_form_and_credential_isolation(preview_case, monkeypatch):
     monkeypatch.setattr(svc, "check_target", fail)
     panel.check.click()
     assert not panel.check.disabled and "do-not-render" not in panel.status.value + panel.output.value
+
+
+def test_f11_pause_before_transient_requires_publication():
+    running = State(Counts(10)).start("start", 0, "owner")
+    requested = running.pause(running.revision)
+    waiting = requested.fail(requested.revision, "owner", "TRANSIENT", now=100)
+    assert waiting.status == Status.RETRY_WAIT and waiting.owner_id == "owner"
+    assert waiting.pause_requested and waiting.retry_at == 105
+    awake = waiting.wake(waiting.revision, "owner", now=100)
+    assert awake.retries == waiting.retries and awake.consecutive == waiting.consecutive
+    assert awake.boundary(awake.revision, "owner", published=False) == awake
+    with pytest.raises(ValueError):
+        awake.admit(awake.revision, "owner", 1)
+    done = awake.boundary(awake.revision, "owner", published=True)
+    assert done.status == Status.PAUSED and done.reason == "USER" and done.owner_id is None
+
+
+def test_f01_quote_none_escape_delimiter_and_backslash(tmp_path):
+    path = tmp_path / "unquoted.csv"
+    path.write_bytes(b"id,a\\,b\r\n1,a\\,b\r\n2,C:\\\\data\\\\x\r\n3,\"quoted\"")
+    b = binding(path, ["id", "a,b"], 3, "\\")
+    b["parser"]["quote"] = ""
+    with SourceReader.open(b) as reader:
+        first, = reader.read_batch(1)
+        assert first.values == {"id": "1", "a,b": "a,b"}
+        cursor = reader.cursor
+        tail = reader.read_batch(2)
+    assert [r.values["a,b"] for r in tail] == [r"C:\data\x", '"quoted"']
+    assert not any(r.error for r in [first, *tail])
+    with SourceReader.open(b, cursor) as reader:
+        assert reader.read_batch(2) == tail
+
+
+def test_f02_column_materialization_routes():
+    # Fail if a plain column is indexed at all, even if it bypasses _arrow_value.
+    calls = []
+
+    class BulkOnly:
+        def __init__(self, values):
+            self.values = values
+            self.type = values.type
+
+        def to_pylist(self):
+            calls.append(self.type)
+            return self.values.to_pylist()
+
+    arrays = {
+        "i": BulkOnly(pa.array([1, None])),
+        "text": BulkOnly(pa.array(["a", "b"])),
+        "decimal": BulkOnly(pa.array([Decimal("1.2300"), None])),
+        "lists": BulkOnly(pa.array([[[1, None], []], None])),
+        "fixed": BulkOnly(pa.array([[1, 2], None], type=pa.list_(pa.int32(), 2))),
+        "ts": pa.array([[[-1]], None], type=pa.large_list(pa.list_(pa.timestamp("ns", "UTC")))),
+        "map": pa.array([[[("k", 1), ("k", 2)]], None], type=pa.list_(pa.map_(pa.string(), pa.int64()))),
+        "obj": pa.array([[{"d": 1}], None], type=pa.list_(pa.struct([("d", pa.date32())]))),
+        "clock": pa.array([1001, None], type=pa.time64("ns")),
+        "span": pa.array([-1, None], type=pa.duration("ns")),
+        "interval": pa.array([(1, 2, 3), None], type=pa.month_day_nano_interval()),
+    }
+
+    class Batch:
+        num_rows = 2
+        column = staticmethod(arrays.__getitem__)
+
+    a, b = readers._materialize(Batch(), list(arrays))
+    assert calls == [col.type for col in arrays.values() if isinstance(col, BulkOnly)]
+    assert a["i"] == 1 and a["lists"] == [[1, None], []] and a["fixed"] == [1, 2]
+    assert a["decimal"] == Decimal("1.2300")
+    assert a["ts"] == [[ArrowTime("timestamp", -1, "ns", "UTC")]]
+    assert isinstance(a["map"][0], MapEntries) and a["map"][0] == [("k", 1), ("k", 2)]
+    assert a["obj"] == [{"d": ArrowTime("date", 1, "d")}]
+    assert a["clock"] == ArrowTime("time", 1001, "ns")
+    assert a["span"] == ArrowTime("duration", -1, "ns")
+    assert a["interval"] == {"months": 1, "days": 2, "nanoseconds": 3}
+    assert b == dict.fromkeys(arrays) | {"text": "b"}
+
+
+def test_f12_switch_target_before_field_edit(preview_case):
+    service, report = preview_case
+    panel = notebook_ui(service, probe_result=report).panel
+    panel.database.value = "sample"
+    panel.name.value = "records"
+    panel.load.click()
+    assert panel.draft.target.backend == "mongodb"
+    warnings = service.validate_draft(panel._snapshot()).warnings
+    assert warnings and all(name in panel.summary.value for name in warnings)
+
+    def edit(kind):
+        panel.selection.value = (1,)
+        panel.editor.value = json.dumps(panel.draft.fields[1] | {"type": kind})
+        panel.save.click()
+
+    for kind in ("date", "timestamp"):
+        panel.backend.value = "postgresql"
+        edit(kind)
+        assert panel.draft.target == Target.postgres("sample", "public", "records")
+        assert panel.draft.fields[1]["type"] == kind
+        panel.backend.value = "mongodb"
+        previous = panel.draft
+        edit("date")
+        assert panel.draft is previous and "BSON" in panel.status.value
+        edit("datetime")
+        assert panel.draft.target == Target.mongo("sample", "records")
+        assert panel.draft.fields[1]["type"] == "datetime"
+
+
+def test_f08_member_policy_without_type(preview_case):
+    service, report = preview_case
+    draft = service.build_draft(service.inspect_probe(report), Target.postgres("db", "public", "t"))
+    draft.id_rule = {"mode": "generated"}
+    draft.fields[2]["members"] = [{"path": "$/[]/time", "time_policy": "utc_naive"}]
+    assert service.validate_draft(draft).errors == ("Member time_policy requires an explicit type",)
+    with pytest.raises(ValueError, match="time_policy requires an explicit type"):
+        service.preview_draft(draft)
