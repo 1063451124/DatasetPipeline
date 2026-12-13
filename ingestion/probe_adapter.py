@@ -99,15 +99,15 @@ def _bind(store, report, paths, registered):
         if not trusted and source.compute_sha256(snap.path) != snap.content_identity:
             raise ValueError(f"SHA-256 mismatch at {snap.partition_id}")
         parts.append(dict(asdict(snap), original_path=file.path, parser=file.parser,
-                          expected_rows=part.rows_profiled))
+                          expected_rows=part.rows_profiled if report.scan.mode == "full" else None))
     source.verify_file_snapshots(snapshots)
     return {"source_id": report.source_id, "observation_id": report.observation_id,
             "content_fingerprint": fingerprint, "partitions": parts}
 
 
 def _inspect(store, report, obs, base, binding, overrides):
-    if report.report_schema_version != 5 or report.scan.mode != "full":
-        raise ValueError("Only Full v5 reports are eligible")
+    if report.report_schema_version != 5 or report.scan.mode not in ("full", "sample"):
+        raise ValueError("Expected a Full or Sample v5 report")
     if obs:
         _check_observation(report, obs)
     if (sum(p.rows_profiled for p in report.partitions) != report.scan.rows_profiled
@@ -116,7 +116,7 @@ def _inspect(store, report, obs, base, binding, overrides):
     paths = _resolve(report.source_files, base, binding, overrides)
     bound = _bind(store, report, paths, obs is not None)
     return Inspection(report.observation_id, report.source_id, tuple(report.columns),
-                      canonical(bound), canonical(report.to_dict()["fields"]), obs is not None)
+                      canonical(bound), canonical(report.to_dict()["fields"]), obs is not None, report.scan.mode)
 
 
 def inspect_probe(store, report_path, *, input_binding=None, overrides=None) -> Inspection:
@@ -150,6 +150,6 @@ def inspect_observation(store, observation_id, *, input_binding=None, overrides=
 def verify_inspection(store, inspection):
     fresh = inspect_observation(store, inspection.observation_id,
                                 input_binding=inspection.binding["partitions"])
-    if (not inspection.registered or fresh.binding_json != inspection.binding_json
+    if (not inspection.registered or fresh.mode != "full" or fresh.binding_json != inspection.binding_json
             or fresh.columns != inspection.columns or fresh.source_id != inspection.source_id):
         raise ValueError("Stale source binding")

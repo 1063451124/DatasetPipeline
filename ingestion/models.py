@@ -67,6 +67,10 @@ class Target:
     schema: str | None = None
 
     @classmethod
+    def from_identity(cls, identity):
+        return cls(identity["backend"], identity["database"], identity["name"], identity["schema"])
+
+    @classmethod
     def mongo(cls, database, collection):
         return cls("mongodb", database, collection)
 
@@ -88,6 +92,7 @@ class Inspection:
     binding_json: str
     fields_json: str
     registered: bool
+    mode: str
 
     @property
     def binding(self):

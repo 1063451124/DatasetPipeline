@@ -46,18 +46,66 @@ PG_TYPES = {"string": "TEXT", "boolean": "BOOLEAN", "float64": "DOUBLE PRECISION
             "timestamp": "TIMESTAMP", "timestamptz": "TIMESTAMPTZ", "interval": "INTERVAL"}
 
 
-def _physical(kind, pg, storage="preserve"):
+CONTAINERS = {"array", "object", "map", "json"}
+SYSTEM_COLUMNS = ("_id", "run_id")
+
+
+def array_parts(kind):
+    """Split only the array wrappers. Quoted object keys may themselves contain angle brackets."""
+    if not isinstance(kind, str):
+        raise ValueError("Missing field type")
+    depth = 0
+    while kind.startswith("array<") and kind.endswith(">"):
+        depth += 1
+        kind = kind[6:-1]
+    return depth, kind
+
+
+def type_parts(kind):
+    """Return array depth and the leaf type of a normalized Plan field."""
+    depth, kind = array_parts(kind)
+    if kind not in PG_TYPES and kind not in CONTAINERS and kind != "datetime":
+        raise ValueError(f"Invalid field type: {kind}")
+    return depth, kind
+
+
+def _physical(kind, pg, storage="preserve", time_policy=None):
+    """Validate target-specific rules and resolve the physical type in one place."""
+    depth, leaf = type_parts(kind)
+    if storage == "item_json_text":
+        if not depth or (depth == 1 and leaf not in CONTAINERS):
+            raise ValueError("item_json_text requires an array of containers")
+    elif storage != "preserve":
+        raise ValueError("Invalid storage")
+    if time_policy is not None:
+        expected = "utc_naive" if pg and leaf == "timestamp" else None
+        if not pg and leaf == "date":
+            expected = "utc_midnight"
+        if time_policy != expected:
+            raise ValueError("Invalid time_policy for target and field type")
     if not pg:
-        return kind
-    if kind.startswith("array<") and kind.endswith(">"):
+        if leaf in {"time", "interval"} or (leaf == "date" and time_policy != "utc_midnight"):
+            raise ValueError("Explicit BSON conversion required")
         if storage == "item_json_text":
-            return "TEXT[]"
-        inner = kind[6:-1]
-        if inner in PG_TYPES:
-            return PG_TYPES[inner] + "[]"
-        if inner == "object":
-            return "JSONB[]"
-    return PG_TYPES.get(kind, "JSONB")
+            return "array<string>"
+        if leaf == "date":
+            return "array<" * depth + "datetime" + ">" * depth
+        return kind
+    if leaf == "datetime":
+        raise ValueError("Choose timestamp or timestamptz")
+    if storage == "item_json_text":
+        return "TEXT[]"
+    if depth == 1 and leaf in PG_TYPES:
+        return PG_TYPES[leaf] + "[]"
+    if depth == 1 and leaf == "object":
+        return "JSONB[]"
+    if depth or leaf in CONTAINERS:
+        return "JSONB"
+    return PG_TYPES[leaf]
+
+
+def projection_type(rule, pg):
+    return _physical(rule["type"], pg, rule.get("storage", "preserve"), rule.get("time_policy"))
 
 
 def projected(rules, before):
@@ -71,8 +119,8 @@ def projected(rules, before):
         name, *tail = rule["path"]
         kind = "object" if tail else rule["type"]
         storage = "preserve" if tail else rule.get("storage", "preserve")
-        physical = _physical(kind, pg, storage)
-        semantics = kind + "/" + storage if kind.startswith(("array", "object", "map")) else ""
+        physical = _physical("object", pg) if tail else projection_type(rule, pg)
+        semantics = kind + "/" + storage if kind in CONTAINERS or kind.startswith("array<") else ""
         cols[name] = Column(name, physical, True if tail else rule["nullable"], semantics)
     return cols
 
@@ -105,6 +153,38 @@ def _describe(target, action):
         "TYPE " if op == "widen" else "") + col["physical"]
 
 
+def _wider(wide, narrow):
+    return (wide in INTEGERS and narrow in INTEGERS
+            and INTEGERS.index(wide) > INTEGERS.index(narrow))
+
+
+def _column_diff(old, new, pg, actions, errors):
+    for name in sorted(old.keys() - new.keys()):
+        errors.append(f"Drop or rename {name}")
+    for name, col in new.items():
+        prev = old.get(name)
+        if prev is None:
+            if not pg or name in SYSTEM_COLUMNS:
+                continue
+            if col.nullable:
+                actions.append({"op": "add", "column": asdict(col)})
+            else:
+                errors.append(f"Required addition {name}")
+            continue
+        if name in SYSTEM_COLUMNS and prev.nullable:
+            continue  # Diagnosed by the system-column check.
+        # A PG catalog can describe JSONB but cannot infer the approved JSON shape.
+        if pg and not prev.semantics:
+            prev = replace(prev, semantics=col.semantics)
+        if prev == col:
+            continue
+        if (pg and name not in SYSTEM_COLUMNS and _wider(col.physical, prev.physical)
+                and replace(prev, physical=col.physical) == col):
+            actions.append({"op": "widen", "column": asdict(col)})
+        else:
+            errors.append(f"Incompatible column {name}")
+
+
 def diff(before: Snapshot, after: Snapshot):
     """Both snapshots are complete. Missing old columns here are explicit drops."""
     errors, actions = list(before.blockers), []
@@ -122,32 +202,16 @@ def diff(before: Snapshot, after: Snapshot):
         errors.append("Primary key change")
     if len(old) != len(before.columns) or len(new) != len(after.columns):
         errors.append("Duplicate column")
-    if not {"_id", "run_id"} <= new.keys():
-        errors.append("Missing system columns")
+    required = new if before.object_id is None else old
+    for name in SYSTEM_COLUMNS:
+        if name not in required or required[name].nullable:
+            errors.append(f"Missing or nullable system column {name}")
     if before.object_id is None:
         if old or before.indexes or before.nonempty:
             errors.append("Inconsistent absent target")
         actions.append({"op": "create", "columns": [asdict(c) for c in after.columns]})
     else:
-        for name in ("_id", "run_id"):
-            if name not in old or old[name].nullable:
-                errors.append(f"Missing or nullable system column {name}")
-        for name in sorted(old.keys() - new.keys()):
-            errors.append(f"Drop or rename {name}")
-        for name, col in new.items():
-            prev = old.get(name)
-            if prev is None:
-                if not col.nullable:
-                    errors.append(f"Required addition {name}")
-                else:
-                    actions.append({"op": "add", "column": asdict(col)})
-            elif prev != col:
-                if (pg and name not in {"_id", "run_id"} and prev.physical in INTEGERS
-                        and col.physical in INTEGERS and INTEGERS.index(prev.physical) < INTEGERS.index(col.physical)
-                        and replace(prev, physical=col.physical) == col):
-                    actions.append({"op": "widen", "column": asdict(col)})
-                else:
-                    errors.append(f"Incompatible column {name}")
+        _column_diff(old, new, pg, actions, errors)
     existing = {i.name: i for i in before.indexes}
     for idx in before.indexes:
         if idx not in after.indexes or idx.unique and idx.keys != (("_id", 1),):
@@ -173,8 +237,12 @@ def review_snapshot(rules, target, before):
     for name, col in columns.items():
         if name not in desired and not (col.nullable or col.omittable):
             errors.append(f"Cannot omit {name}")
-        if name in desired and col.omittable:
-            desired[name] = replace(desired[name], omittable=True)
+        if name in desired:
+            requested = desired[name]
+            if (target.backend == "postgresql" and name not in SYSTEM_COLUMNS
+                    and _wider(col.physical, requested.physical)):
+                requested = replace(requested, physical=col.physical)
+            desired[name] = replace(requested, omittable=col.omittable)
     columns.update(desired)
     if len({k.casefold() for k in columns}) != len(columns):
         errors.append("Case collision with target")

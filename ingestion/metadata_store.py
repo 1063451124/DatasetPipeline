@@ -7,7 +7,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from uuid import uuid4
 
-from .models import Page, Plan, RunSummary, Status, canonical, digest
+from .models import Page, Plan, RunSummary, Status, Target, canonical, digest
 
 DDL = """
 CREATE TABLE IF NOT EXISTS metadata.ingestion_plans (
@@ -139,10 +139,12 @@ class MetadataStore:
     def save_plan(self, plan):
         payload = plan.payload
         if plan.based_on_plan_id:
-            parent = self.get_plan(plan.based_on_plan_id).payload
-            if (parent["source_binding"]["source_id"] != payload["source_binding"]["source_id"]
-                    or parent["target_identity"] != payload["target_identity"]):
-                raise ValueError("Incompatible parent plan")
+            parent = self.get_plan(plan.based_on_plan_id).payload["target_identity"]
+            target = payload["target_identity"]
+            if (Target.from_identity(parent) != Target.from_identity(target)
+                    or parent["instance"] != target["instance"]
+                    or (parent["object_id"] and target["object_id"] and parent["object_id"] != target["object_id"])):
+                raise ValueError("Incompatible parent plan target")
         args = (plan.plan_id, plan.observation_id, plan.based_on_plan_id, plan.approval_request_id,
                 plan.plan_version, _encode(payload, self.pg), plan.plan_digest, plan.reviewer)
         with self._session(write=True) as q:
@@ -181,11 +183,12 @@ class MetadataStore:
         return self._summary(row)
 
     def _summary(self, row):
-        options, stats = (_decode(row[i], self.pg) for i in (5, 8))
+        options, cursor, stats = (_decode(row[i], self.pg) for i in (5, 6, 8))
+        budget = None if row[3] == Status.PREPARED else cursor.get("budget")
         counts = [stats.get(k, 0) for k in ("read", "inserted", "skipped", "rejected")]
         return RunSummary(*row[:3], Status(row[3]), row[4], stats.get("phase", "prepared"),
                           *counts, options["expected"] - counts[0], stats.get("outstanding", counts[3]),
-                          stats.get("unchecked_skipped", 0), options.get("max_rejected"), stats.get("retry_at"))
+                          stats.get("unchecked_skipped", 0), budget, stats.get("retry_at"))
 
     def get_run(self, run_id):
         with self._session() as q:

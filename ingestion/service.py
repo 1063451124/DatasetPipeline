@@ -58,6 +58,8 @@ class IngestionService:
 
     def approve_plan(self, draft: PlanDraft, *, connection: Connection, review_id, reviewer, request_id,
                      python_file=None, plan_path=None) -> Plan:
+        if draft.inspection.mode != "full":
+            raise ValueError("Approval requires a Full v5 observation")
         return review.approve_plan(self._store, draft, self._adapter(draft.target), self._connection(connection),
                                    review_id, reviewer, request_id, python_file, plan_path)
 
