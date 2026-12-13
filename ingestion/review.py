@@ -1,36 +1,76 @@
 """Normalize once for validation, read-only comparison and approval."""
 import json
 import os
+import re
 import tempfile
+from collections import defaultdict
 from dataclasses import asdict, replace
 from pathlib import Path
 from uuid import uuid4
 
 from . import functions, probe_adapter
-from .models import Plan, PlanDraft, Validation, canonical, digest
-from .targets.common import PG_TYPES, review_snapshot
+from .models import Plan, PlanDraft, Target, Validation, canonical, digest
+from .targets.common import array_parts, projection_type, review_snapshot, type_parts
+
+
+def _suggested_type(fact):
+    """Normalize Probe hints without treating sampled object keys as an exhaustive schema."""
+    candidate = fact.get("candidate") or {}
+    hint = candidate.get("recommended_logical_type")
+    if not hint:
+        return "string"
+    depth, leaf = array_parts(hint)
+    if leaf.startswith("object<") and leaf.endswith(">"):
+        leaf = "object"
+    elif leaf.startswith("map<") and leaf.endswith(">"):
+        leaf = "map"
+    elif re.fullmatch(r"decimal\(\d+,\s*\d+\)", leaf):
+        leaf = "float64"
+    else:
+        leaf = {"float32": "float64", "timestamp with time zone": "timestamptz",
+                "timestamp_ns": "timestamp", "timestamp_ms": "timestamp", "timestamp_s": "timestamp",
+                "integer_text": "string", "numeric_text": "string"}.get(leaf, leaf)
+    try:
+        type_parts(leaf)
+    except ValueError:
+        leaf = "json" if depth else "string"
+    return "array<" * depth + leaf + ">" * depth
+
+
+def _draft_fields(inspection, previous):
+    facts = inspection.fields
+    by_source = defaultdict(list)
+    for item in previous:
+        by_source[item["source"]].append(item)
+    fields = []
+    for name in inspection.columns:
+        if name not in by_source:
+            by_source[name].append(dict(source=name, write=True, path=[name], nullable=True,
+                                        type=_suggested_type(facts[name]), storage="preserve",
+                                        description_mode="inherit"))
+        for item in by_source[name]:
+            if item["description_mode"] == "inherit":
+                item["description"] = facts[name].get("description")
+            fields.append(item)
+    return fields
 
 
 def build_draft(inspection, target, parent=None):
-    facts = inspection.fields
-    if parent:
-        data = parent.payload
-        if (data["source_binding"]["source_id"] != inspection.source_id
-                or any(data["target_identity"][k] != v for k, v in asdict(target).items())):
-            raise ValueError("Incompatible parent")
-        draft = PlanDraft(inspection, target, data["fields"], parent.plan_id, data["id_rule"],
-                          data["derived"], data["indexes"], functions=(data["functions"] or {}).get("source", ""))
-        for key in ("check_conflicts", "null_tokens", "on_invalid", "quarantine_write_errors"):
-            setattr(draft, key, data["policies"][key])
-        for item in draft.fields:
-            if item["description_mode"] == "inherit":
-                item["description"] = facts[item["source"]].get("description")
-        return draft
-    fields = [dict(source=name, write=False, path=[name], type=None, nullable=True,
-                   description_mode="inherit", description=facts[name].get("description"))
-              for name in inspection.columns]
-    csv = inspection.binding["partitions"][0]["parser"]["format"] == "csv"
-    return PlanDraft(inspection, target, fields, null_tokens=("", "\\N") if csv else ())
+    if parent is None:
+        csv = inspection.binding["partitions"][0]["parser"]["format"] == "csv"
+        return PlanDraft(inspection, target, _draft_fields(inspection, []),
+                         null_tokens=("", "\\N") if csv else ())
+    data = parent.payload
+    if Target.from_identity(data["target_identity"]) != target:
+        raise ValueError("Incompatible parent target")
+    policies = data["policies"]
+    return PlanDraft(
+        inspection, target, _draft_fields(inspection, data["fields"]),
+        based_on_plan_id=parent.plan_id, id_rule=data["id_rule"], derived=data["derived"],
+        indexes=data["indexes"], functions=(data["functions"] or {}).get("source", ""),
+        null_tokens=tuple(policies["null_tokens"]), check_conflicts=policies["check_conflicts"],
+        on_invalid=policies["on_invalid"], quarantine_write_errors=policies["quarantine_write_errors"],
+    )
 
 
 def _require(condition, message):
@@ -57,14 +97,10 @@ def _path(path, tree, pg):
     tree[None] = True
 
 
-def _type(kind):
-    while isinstance(kind, str) and kind.startswith("array<") and kind.endswith(">"):
-        kind = kind[6:-1]
-    _require(kind in {*PG_TYPES, "object", "map", "array", "datetime"}, "Invalid field type")
-
-
 def _projections(draft, pg, calls):
     fields, derived = json.loads(canonical([draft.fields, draft.derived]))
+    _require(isinstance(fields, list) and isinstance(derived, list)
+             and all(isinstance(i, dict) for i in fields + derived), "Invalid projections")
     seen, tree = {}, {}
     facts = draft.inspection.fields
     for item in fields:
@@ -97,15 +133,14 @@ def _projections(draft, pg, calls):
         if not item.get("write", True):
             continue
         _path(item["path"], tree, pg)
-        _type(item["type"])
-        if pg:
-            _require(item["type"] != "datetime", "Choose timestamp or timestamptz")
-        else:
-            _require(item["type"] not in {"date", "time", "interval"}, "Explicit BSON conversion required")
+        projection_type(item, pg)
+        if pg and "source" in item and array_parts(item["type"])[1] == "timestamp":
+            native = facts[item["source"]].get("native") or {}
+            source_type = native.get("logical_type") or ""
+            if array_parts(source_type)[1] in ("timestamp with time zone", "timestamptz"):
+                _require(item.get("time_policy") == "utc_naive", "Offset timestamp requires utc_naive")
         _require(type(item["nullable"]) is bool, "Expected nullable flag")
-        storage = item.get("storage", "preserve")
-        _require(storage == "preserve" or storage == "item_json_text" and item["type"].startswith("array"),
-                 "Invalid storage")
+        _require(item.get("missing", "error") in ("error", "null", "omit"), "Invalid missing policy")
         places = item.get("truncate_places")
         _require(places is None or item["type"] == "float64" and type(places) is int and 0 <= places <= 8,
                  "Invalid truncate_places")
@@ -162,12 +197,12 @@ def _normalize(draft, python_file=None):
 def validate_draft(draft, *, python_file=None) -> Validation:
     try:
         rules = _normalize(draft, python_file)
-    except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+    except (ValueError, KeyError, TypeError, OSError) as exc:
         return Validation((str(exc),))
     draft.functions = (rules["functions"] or {}).get("source", "")
     facts = draft.inspection.fields
     warnings = [name for name, f in facts.items()
-                if f.get("candidate", {}).get("status") != "candidate" or f.get("nested", {}).get("limited")
+                if (f.get("candidate") or {}).get("status") != "candidate" or (f.get("nested") or {}).get("limited")
                 or f.get("numeric") or any(f.get("risk_counts", {}).values())]
     return Validation(warnings=tuple(warnings))
 
