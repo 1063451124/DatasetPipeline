@@ -116,7 +116,8 @@ def _inspect(store, report, obs, base, binding, overrides):
     paths = _resolve(report.source_files, base, binding, overrides)
     bound = _bind(store, report, paths, obs is not None)
     return Inspection(report.observation_id, report.source_id, tuple(report.columns),
-                      canonical(bound), canonical(report.to_dict()["fields"]), obs is not None, report.scan.mode)
+                      canonical(bound), canonical(report.to_dict()["fields"]), obs is not None, report.scan.mode,
+                      report.dataset_id, report.scan.engine_version, report.scan.rows_profiled)
 
 
 def inspect_probe(store, report_path, *, input_binding=None, overrides=None) -> Inspection:

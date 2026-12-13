@@ -93,6 +93,9 @@ class Inspection:
     fields_json: str
     registered: bool
     mode: str
+    dataset_id: str = ""
+    engine_version: str = ""
+    rows_profiled: int = 0
 
     @property
     def binding(self):
@@ -184,3 +187,47 @@ class RunSummary:
 class Page(NamedTuple):
     items: tuple[RunSummary, ...]
     total: int
+
+
+@dataclass(frozen=True)
+class SourceRow:
+    pos: SourcePos
+    values: dict
+    line_start: int | None = None
+    line_end: int | None = None
+    row_group: int | None = None
+    row_in_group: int | None = None
+    error: str | None = None
+    raw_fields: tuple[str, ...] | None = None
+
+
+class FieldError(ValueError):
+    def __init__(self, code, path):
+        self.code = code
+        self.path = tuple(path)
+        super().__init__(f"{code} at {self.path!r}")
+
+
+@dataclass(frozen=True)
+class Result:
+    source: SourceRow
+    document: dict | None
+    error: FieldError | None = None
+
+
+@dataclass(frozen=True)
+class Preview:
+    rows: tuple[Result, ...]
+    physical_types: dict[str, str]
+    run_id: str | None
+
+
+class ArrowTime(NamedTuple):
+    kind: str
+    value: int
+    unit: str
+    timezone: str | None = None
+
+
+class MapEntries(list):
+    """Ordered Arrow MAP pairs. Do not silently collapse duplicate keys into a dict."""

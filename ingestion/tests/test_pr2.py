@@ -1,0 +1,897 @@
+import asyncio
+import csv
+import json
+import math
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from rdkit import Chem
+
+from ingestion import Control, Connection, IngestionService, SourcePos, Target, Status, readers
+from ingestion.models import ArrowTime, MapEntries, SourceRow
+from ingestion.readers import SourceError, SourceReader
+from ingestion.state import Counts, State, outstanding, prefix
+from ingestion.targets.common import Snapshot
+from ingestion.temporal import convert_time, interval
+from ingestion.transform import Transform, generated_key
+from ingestion.ui_notebook import notebook_ui
+from schema_probe import run_probe
+
+
+def binding(path, columns, n, escape='"'):
+    parser = dict(
+        format=path.suffix[1:], columns=columns, delimiter=",", quote='"', escape=escape, encoding="utf-8-sig"
+    )
+    return dict(
+        partition_id="part-00001",
+        path=str(path),
+        parser=parser,
+        expected_rows=n,
+        size_bytes=path.stat().st_size,
+        mtime_ns=path.stat().st_mtime_ns,
+    )
+
+
+def test_f01_csv_resume_and_escape(tmp_path):
+    p = tmp_path / "q.csv"
+    p.write_bytes('id,v\r\n001,"a\r\nb\\"c"\r\n\r\n002,\\N\r\n003,C:\\file'.encode("utf-8-sig"))
+    b = binding(p, ["id", "v"], 3, "\\")
+    with SourceReader.open(b) as r:
+        first = r.read_batch(1)[0]
+        assert (first.line_start, first.line_end, first.values) == (2, 3, {"id": "001", "v": 'a\r\nb"c'})
+        cursor = r.cursor
+        assert cursor["cookie"].isdecimal()
+        tail = r.read_batch(2)
+        assert [x.values["v"] for x in tail] == ["\\N", "C:\\file"]
+        assert [x.line_start for x in tail] == [5, 6]
+        assert r.eof
+    for resume in (cursor, dict(cursor, runtime="other"), dict(cursor, cookie="invalid")):
+        with SourceReader.open(b, resume) as r:
+            assert r.read_batch(100) == tail
+    p.write_bytes(b"k\r\n\r\nz")
+    with SourceReader.open(binding(p, ["k"], None)) as r:
+        assert [x.values["k"] for x in r.read_batch(5)] == ["", "z"]
+        assert r.eof
+
+
+def test_f01_sparse_anchors(tmp_path):
+    p = tmp_path / "many.csv"
+    p.write_text("k\n" + "a\n" * 2050)
+    b = binding(p, ["k"], 2050)
+    with SourceReader.open(b) as r:
+        rows = r.read_batch(2050)
+        assert [a["record_index"] for a in r.anchors] == [1, 1025, 2049]
+        anchor = r.anchors[-1]
+    with SourceReader.open(b, anchor) as r:
+        assert r.read_batch(2) == rows[-2:]
+
+
+@pytest.mark.parametrize("packages", [1, 4, 16])
+def test_f02_materialize_once(tmp_path, monkeypatch, packages):
+    p = tmp_path / "one.parquet"
+    n = 16384
+    pq.write_table(pa.table({"i": range(n), "unused": range(n)}), p)
+    b = binding(p, ["i", "unused"], n)
+    real = readers._materialize
+    counts = []
+
+    def measure(block, names):
+        counts.append(block.num_rows)
+        assert block.schema.names == ["i"]
+        yield from real(block, names)
+
+    monkeypatch.setattr(readers, "_materialize", measure)
+    with SourceReader.open(b, projection=["i"], batch_size=3000) as r:
+        rows = [row for _ in range(packages) for row in r.read_batch(n // packages)]
+        assert r.eof and r.cursor["row_group"] == 1 and r.cursor["row_in_group"] == 0
+    assert sum(counts) == n
+    assert all(
+        (row.pos.record_index, row.row_group, row.row_in_group, row.values) == (i + 1, 0, i, {"i": i})
+        for i, row in enumerate(rows)
+    )
+    counts.clear()
+    with SourceReader.open(b, {"record_index": 12001}, ["i"], batch_size=2048) as r:
+        assert r.read_batch(n) == rows[12000:]
+    assert sum(counts) == n - 12000
+
+
+def test_f02_projection_zero_and_resume(tmp_path):
+    path = tmp_path / "t.parquet"
+    table = pa.table(
+        {
+            "a.b": [1, 2, 3],
+            "a": [{"b": 9, "other": "x"}] * 3,
+            "t": pa.array([-1, 1, None], type=pa.timestamp("ns", "UTC")),
+            "m": pa.array([[("a", 1), ("a", 2)], [], None], type=pa.map_(pa.string(), pa.int64())),
+        }
+    )
+    pq.write_table(table, path, row_group_size=2)
+    b = binding(path, table.schema.names, 3)
+    with SourceReader.open(b, projection=[]) as r:
+        assert [x.values for x in r.read_batch(3)] == [{}, {}, {}]
+    with SourceReader.open(b, projection=["a.b", "a", "t", "m"]) as r:
+        first, second = r.read_batch(2)
+        assert first.values["a.b"] == 1 and first.values["a"] == {"b": 9, "other": "x"}
+        assert first.values["t"] == ArrowTime("timestamp", -1, "ns", "UTC")
+        assert isinstance(first.values["m"], MapEntries) and len(first.values["m"]) == 2
+        cursor = r.cursor
+        assert (cursor["row_group"], cursor["row_in_group"]) == (1, 0)
+        last = r.read_batch(1)
+    with SourceReader.open(b, cursor) as r:
+        assert r.read_batch(4) == last
+    with pytest.raises(SourceError):
+        SourceReader.open(b | {"expected_rows": 4})
+    with SourceReader.open(b | {"expected_rows": None}, projection=["a.b"]) as r:
+        assert r.read_batch(1)[0].values == {"a.b": 1}
+
+
+def field(kind="string", **kw):
+    return dict(source="v", path=["items"], type=kind, nullable=True, write=True, storage="preserve") | kw
+
+
+def transform(fields, key=None, *, pg=True, derived=(), funcs=None, run_id=None, nulls=("", "\\N")):
+    return Transform(
+        dict(
+            fields=fields,
+            id_rule=key or {"mode": "generated"},
+            derived=derived,
+            policies={"null_tokens": nulls},
+            target_identity={"backend": "postgresql" if pg else "mongodb"},
+        ),
+        funcs or {},
+        run_id,
+    )
+
+
+def row(value, i=1, **kwargs):
+    return SourceRow(SourcePos("part-00001", i), dict(v=value, **kwargs))
+
+
+def test_f03_scalars_and_keys():
+    f = transform(
+        [
+            field("float64", truncate_places=2),
+            field("string", path=["a.b"]),
+            field("boolean", source="flag", path=["a", "b"]),
+        ],
+        dict(mode="source", type="string", source="id"),
+    )
+    x = f(row("-1.239", id="001", flag="TrUe"))
+    assert x.document == {"_id": "001", "items": -1.23, "a.b": "-1.239", "a": {"b": True}, "run_id": None}
+    zero = f(row("-0.001", id="001", flag="0")).document["items"]
+    assert zero == 0.0 and math.copysign(1, zero) == 1
+    assert f(row(" \u00a0\\N ", id="001", flag="0")).document["items"] is None
+    assert f(row("0", id=" ", flag="false")).error.path == ("_id",)
+    assert f(row("NaN", id="z", flag="false")).error
+    assert f(row("0", id="z", flag=2)).error.path == ("a", "b")
+    integer = transform([], dict(mode="source", source="v", type="integer"))
+    for raw in (True, 1 << 63, "-9223372036854775809", "1.1"):
+        assert integer(row(raw)).error
+    assert integer(row("-9223372036854775808")).document["_id"] == -(1 << 63)
+    assert transform([field()], nulls=())(row("")).document["items"] == ""
+    python = transform(
+        [], dict(mode="python", type="integer", function="f", inputs=["v"]), funcs={"f": lambda v: v}
+    )
+    assert python(row(8)).document["_id"] == 8
+    assert python(row("8")).error
+
+
+def test_f03_single_molecule_parse(monkeypatch):
+    calls = []
+    real = Chem.MolFromSmiles
+
+    def parse(s):
+        calls.append(s)
+        return real(s)
+
+    monkeypatch.setattr(Chem, "MolFromSmiles", parse)
+    f = transform(
+        [],
+        dict(mode="smiles", source="v"),
+        derived=[
+            field("boolean" if k == "is_flat" else "string", path=[k], molecule=k)
+            for k in ("SMILES", "flat_smiles", "is_flat")
+        ],
+    )
+    a, b = (f(row(s)).document for s in ("F[C@H](Cl)Br", "F[C@@H](Cl)Br"))
+    assert len(calls) == 2 and a["_id"] != b["_id"] and len(a["_id"]) == 20
+    assert a["flat_smiles"] == b["flat_smiles"] and not a["is_flat"]
+    assert f(row("invalid")).error.code == "INVALID_SMILES"
+
+
+def test_f04_uuid():
+    run = "0" * 31 + "1"
+    pos = row(None).pos
+    expected = "ae34a6f3b4ad5a8a80ea6efb128eac8d"
+    assert generated_key(run, pos) == expected
+    assert (
+        len(
+            {
+                expected,
+                generated_key("2" * 32, pos),
+                generated_key(run, ("other", 1)),
+                generated_key(run, ("part-00001", 2)),
+            }
+        )
+        == 4
+    )
+    f = transform([], run_id=run)
+    for limit in (1, 3, 12):
+        assert [f(row(None, i)).document["_id"] for i in range(1, limit + 1)][0] == expected
+
+
+def nested(raw, kind="array<json>", pg=True, **kw):
+    return transform([field(kind, **kw)], pg=pg)(row(raw))
+
+
+def test_f05_dual_storage():
+    raw = '[null,[],{"中":"a\\"b","b":[1.0000000000000000001,-0.0,1e-20]},[[[2],[]],[3]]]'
+    kept = nested(raw).document["items"]
+    items = nested(raw, storage="item_json_text").document["items"]
+    assert items[2] == '{"b":[1.0000000000000000001,0,0.00000000000000000001],"中":"a\\"b"}'
+    assert [json.loads(x, parse_float=Decimal) if x else None for x in items] == kept
+    assert nested('[1,[2],"[2]"]').document["items"] == [1, [2], "[2]"]
+    err = nested("[1,[2]]", storage="item_json_text").error
+    assert (err.code, err.path) == ("ITEM_NOT_CONTAINER", ("items", 0))
+    assert nested('["[1]","null",""]', "array<string>").document["items"] == ["[1]", "null", ""]
+    assert nested("['NH2','OH']", "array<string>", list_literal=True).document["items"] == ["NH2", "OH"]
+    assert nested("[__import__('os')]", "array<string>", list_literal=True).error
+    assert nested("[[[1],[2,3]],[],[[4]]]", "array<array<array<int16>>>").document["items"][0][1] == [2, 3]
+
+
+def test_f06_member_checks():
+    raw = '[{"atoms":[{"xy":[0,1]},{"xy":[1,"bad"]}]}]'
+    m = [dict(path="$/[]/atoms/[]/xy/[]", type="int16", nullable=False)]
+    assert nested(raw, members=m).error.path == ("items", 0, "atoms", 1, "xy", 1)
+    assert nested('[{"z":1,"z":2}]').error.path == ("items", 0, "z")
+    assert nested("[1,null,2]", "array<int8>").document["items"] == [1, None, 2]
+    assert nested("[1,null,2]", "array<int8>", members=[dict(path="$/[]", nullable=False)]).error.path == (
+        "items",
+        1,
+    )
+    assert nested('[{"x":1.0000000000000000001}]', pg=False).error.path == ("items", 0, "x")
+    assert nested("[1,NaN]").error.path == ("items", 1)
+    assert nested("[1,1e999999]").error.path == ("items", 1)
+    wide = str(2**127)
+    assert nested(f"[1,{wide}]", "array<int64>").error.path == ("items", 1)
+    assert nested(f"[1,{wide}]", "array<string>").document["items"] == ["1", wide]
+    deep = "[" * 35 + "1" + "]" * 35
+    assert nested(deep).document["items"] == json.loads(deep)
+    entries = MapEntries([("x", 1), ("x", 2)])
+    assert nested(entries, "map").error.code == "DUPLICATE_KEY"
+    assert nested(MapEntries([(2, 1)]), "map").error.code == "INVALID_KEY"
+    assert nested(MapEntries([("x", 2)]), "map").document["items"] == {"x": 2}
+    for policy in ("omit", "null", "error"):
+        result = nested('[{},{"x":null}]', members=[dict(path="$/[]/x", missing=policy)])
+        if policy == "error":
+            assert result.error.path == ("items", 0, "x")
+        else:
+            assert result.document["items"] == [{} if policy == "omit" else {"x": None}, {"x": None}]
+    special = {"[]": "1", "a/b": "2", "~": "3", "a.b": 4, "a": {"b": 5}}
+    rules = [dict(path="$/" + k, type="int16") for k in ("~2]", "a~1b", "~0")]
+    assert nested(special, "object", members=rules).document["items"] == {
+        "[]": 1,
+        "a/b": 2,
+        "~": 3,
+        "a.b": 4,
+        "a": {"b": 5},
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2026-12-11T09:02:03.123456789+08:00",
+        "2026-12-11 01:02:03.123456789",
+        "2026-12-11T01:02:03.123456789Z",
+    ],
+)
+def test_f07_offsets(text):
+    assert convert_time(text, "datetime", False) == datetime(2026, 12, 11, 1, 2, 3, 123000, timezone.utc)
+    assert convert_time(text, "timestamptz", True) == datetime(2026, 12, 11, 1, 2, 3, 123456, timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "2023-02-29T00:00:00",
+        "2020-01-01",
+        "12:00:00",
+        "null",
+        "2019-01-01T00:00:60",
+        "2019-01-01T00:00:00+01:60",
+        "2019-01-01T00:00:00.1234567890",
+        "NaT",
+        1234,
+    ],
+)
+def test_f07_invalid(raw):
+    assert nested(raw, "datetime", pg=False).error.path == ("items",)
+
+
+def test_f07_f08_precision():
+    for raw in ("1969-12-31T23:59:59.999999999Z", ArrowTime("timestamp", -1, "ns", "UTC")):
+        assert convert_time(raw, "datetime", False).microsecond == 999000
+        assert convert_time(raw, "timestamptz", True) == datetime(
+            1969, 12, 31, 23, 59, 59, 999999, timezone.utc
+        )
+        with pytest.raises(ValueError):
+            convert_time(raw, "timestamp", True)
+        assert convert_time(raw, "timestamp", True, "utc_naive") == datetime(1969, 12, 31, 23, 59, 59, 999999)
+    assert convert_time("2024-02-29", "date", True) == date(2024, 2, 29)
+    assert convert_time("23:59:59.999999999", "time", True) == time(23, 59, 59, 999999)
+    assert convert_time("2024-02-29", "date", False, "utc_midnight") == datetime(
+        2024, 2, 29, tzinfo=timezone.utc
+    )
+    assert convert_time(ArrowTime("time", 1001, "ns"), "time", True) == time(0, 0, 0, 1)
+    assert convert_time(ArrowTime("date", 1, "d"), "date", True) == date(1970, 1, 2)
+    for bad, kind in (
+        ("2023-02-29", "date"),
+        ("12:34", "time"),
+        ("12:00:00+01:00", "time"),
+        ("2026-01-01T00:00:00", "date"),
+    ):
+        with pytest.raises(ValueError):
+            convert_time(bad, kind, True)
+
+
+def test_f08_intervals():
+    assert interval("P1Y2M3DT4H5M6.123456789S") == (14, 3, 14706123456)
+    assert interval("P1M") != interval("P30D") and interval("P1D") != interval("PT24H")
+    assert interval("-P2W") == (0, -14, 0)
+    assert interval("-PT0.000001001S") == (0, 0, -1)
+    assert interval(ArrowTime("duration", -1, "ns")) == (0, 0, 0)
+    assert interval(dict(months=1, days=-4, nanoseconds=-1001)) == (1, -4, -1)
+    for bad in ("PT", "P", "P1DT", "P1W2D", "P0.5M", "P1H", "P1D1Y", "P2147483648D", "PT999999999999999H"):
+        with pytest.raises(ValueError):
+            interval(bad)
+
+
+def test_f09_boundaries(tmp_path):
+    p = tmp_path / "data.csv"
+    for data, n, ok in (
+        ("a,b\n", 0, True),
+        ("a,b\n1,x\n", 0, False),
+        ("a,b\n", 1, False),
+        ('a,b\n1,"x', 1, False),
+        ("a,b\n1,2\n2,3", 1, False),
+    ):
+        p.write_text(data)
+        with SourceReader.open(binding(p, ["a", "b"], n)) as r:
+            if ok:
+                assert r.read_batch(10) == [] and r.eof
+            else:
+                with pytest.raises(SourceError):
+                    r.read_batch(2)
+    p.write_text("id,v\n1,abc\n2\n3,k,extra\n4,z\n")
+    with SourceReader.open(binding(p, ["id", "v"], 4)) as r:
+        data = r.read_batch(4)
+        assert data[1].raw_fields == ("2",)
+        p.write_text("id,v\n")
+        with pytest.raises(SourceError, match="SOURCE_CHANGED"):
+            r.read_batch(1)
+    f = transform([field()])
+    valid, err = prefix(map(f, data), "stop")
+    assert len(valid) == 1 and err.source.pos.record_index == 2
+    all_rows, err = prefix(map(f, data), "quarantine")
+    assert len(all_rows) == 4 and err is None and sum(x.error is not None for x in all_rows) == 2
+    pq.write_table(pa.table({"id": pa.array([], type=pa.int64())}), p.with_suffix(".parquet"))
+    with SourceReader.open(binding(p.with_suffix(".parquet"), ["id"], 0)) as r:
+        assert not r.read_batch(1) and r.eof
+
+
+def test_f09_rejected_limit():
+    s = State(Counts(10), max_rejected=1).start("start", 0, "w")
+    s = s.admit(1, "w", 2).settle(2, "w", inserted=1, transform_rejected=1)
+    assert s.boundary(3, "w", published=True).remaining() == 8
+    s = s.admit(3, "w", 3).settle(4, "w", conflict=1, write_rejected=1, skipped=1)
+    assert s.counts.rejected == 3 and s.counts.read == 5
+    assert s.remaining() == 0
+    assert s.boundary(5, "w", published=True).reason == "REJECT_LIMIT"
+
+
+def test_f10_budget_progress():
+    s = State(Counts(1100)).start("start", 0, "w")
+    assert s.budget == s.remaining() == 1000
+    s = s.admit(1, "w", 500).settle(2, "w", inserted=500)
+    assert s.start("start", 0, "w").remaining() == 500
+    with pytest.raises(ValueError):
+        s.admit(3, "w", 501)
+    s = s.admit(3, "w", 500).settle(4, "w", inserted=500)
+    s = s.boundary(5, "w", published=True)
+    assert s.status == Status.PAUSED and s.reason == "LIMIT"
+    assert s.start("start", 0, "w") == s
+    s = s.start("another", 6, "v", 100)
+    s = s.admit(7, "v", 100).settle(8, "v", skipped=100)
+    assert s.boundary(9, "v", published=True, eof=True).status == Status.COMPLETED
+    assert State(Counts(2000)).start("all", 0, "w", None).remaining() == 2000
+    for bad in (False, True, 0, 1.1, -1):
+        with pytest.raises(ValueError):
+            State(Counts(10)).start("bad", 0, "w", bad)
+
+
+def test_f10_backoff():
+    s = State(Counts(2000)).start("start", 0, "w")
+    now = 10
+    for delay in (5, 15, 30, 60, 120):
+        s = s.fail(s.revision, "w", "TRANSIENT", now=now)
+        assert s.retry_at == now + delay and s.status == Status.RETRY_WAIT
+        assert s.start("start", 0, "w") == s
+        with pytest.raises(ValueError):
+            s.wake(s.revision, "w", now=s.retry_at - 1)
+        now = s.retry_at
+        s = s.wake(s.revision, "w", now=now)
+    assert s.fail(s.revision, "w", "TRANSIENT", now=now).reason == "RETRY_EXHAUSTED"
+    progressed = s.admit(s.revision, "w", 2)
+    progressed = progressed.settle(progressed.revision, "w", inserted=2)
+    assert progressed.retries == 5 and progressed.consecutive == 0 and progressed.remaining() == 998
+    retry = progressed.fail(progressed.revision, "w", "TRANSIENT", now=now)
+    assert retry.retry_at == now + 5
+    requested = retry.pause(retry.revision)
+    assert requested.status == Status.RETRY_WAIT and requested.pause_requested
+    assert requested.owner_id == "w" and requested.retry_at == retry.retry_at
+    assert requested.boundary(requested.revision, "w", published=True) == requested
+    with pytest.raises(ValueError):
+        requested.wake(retry.revision, "w", now=now)
+    with pytest.raises(ValueError):
+        requested.wake(requested.revision, "other", now=now)
+    awake = requested.wake(requested.revision, "w", now=now)
+    assert awake.status == Status.RUNNING and awake.owner_id == "w" and awake.pause_requested
+    assert awake.retry_at is None and awake.remaining() == 0
+    assert (awake.retries, awake.consecutive) == (retry.retries, retry.consecutive)
+    assert awake.boundary(awake.revision, "w", published=False) == awake
+    paused = awake.boundary(awake.revision, "w", published=True)
+    assert (paused.status, paused.reason, paused.owner_id) == (Status.PAUSED, "USER", None)
+    assert s.settle(s.revision, "w", part_finished=True).consecutive == 0
+
+
+def test_f11_races_and_conservation():
+    a = State(Counts(10)).start("x", 0, "job")
+    assert a.start("x", 0, "job") == a
+    for req, rev in (("y", 0), ("y", 1)):
+        with pytest.raises(ValueError):
+            a.start(req, rev, "other")
+    with pytest.raises(ValueError):
+        a.admit(1, "other", 2)
+    s = a.admit(1, "job", 5)
+    paused = s.pause(s.revision)
+    with pytest.raises(ValueError):
+        paused.settle(s.revision, "job", inserted=5)
+    unknown = paused.fail(paused.revision, "job", "WRITE_OUTCOME_UNKNOWN", now=2)
+    assert unknown.status == Status.NEEDS_REVIEW and unknown.pause(unknown.revision) == unknown
+    resumed = unknown.start("again", unknown.revision, "other", 1)
+    assert resumed.verify_pending and not resumed.remaining()
+    with pytest.raises(ValueError):
+        resumed.admit(resumed.revision, "other", 1)
+    s = paused.settle(paused.revision, "job", inserted=1, skipped=1, conflict=1)
+    assert s.counts.read == 3 and s.counts.rows_extracted == 5 and s.counts.unread_records == 5
+    assert s.counts.unsettled == 7 and s.boundary(s.revision, "job", published=True) == s
+    s = s.settle(s.revision, "job", write_rejected=1, transform_rejected=1)
+    assert s.boundary(s.revision, "job", published=False) == s
+    assert s.boundary(s.revision, "job", published=True).reason == "USER"
+    assert outstanding([3, 4, 5], [2, 3], [4]) == {2, 3, 5}
+    with pytest.raises(ValueError):
+        Counts(2, inserted=1, pending_rows=2)
+    failed = a.fail(1, "job", "AUTH", now=1)
+    assert failed.status == Status.FAILED and failed.start("new", 2, "j").status == Status.RUNNING
+    done = State(Counts(0)).start("empty", 0, "w").boundary(1, "w", published=True, eof=True)
+    with pytest.raises(ValueError):
+        done.start("new", done.revision, "other")
+
+
+class Controlled(IngestionService):
+    def _adapter(self, target):
+        return self
+
+    def inspect(self, target, conn):
+        return Snapshot(target, "fixture")
+
+
+@pytest.fixture
+def preview_case(tmp_path):
+    paths = []
+    db = tmp_path / "metadata.duckdb"
+    for n in (0, 1):
+        p = tmp_path / f"part{n}.csv"
+        with p.open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["a.b", "v", "items"])
+            for j in range(4):
+                w.writerow(
+                    [
+                        str(n * 10 + j).zfill(4),
+                        str(j),
+                        '[{"n":170141183460469231731687303715884105728,"z":1.0000000000000000001}]',
+                    ]
+                )
+        paths.append(str(p))
+    result = run_probe(paths, tmp_path / "out", catalog=str(db), dataset_name="ui")
+    svc = Controlled(control=Control.local(db), work_root=tmp_path)
+    return svc, result
+
+
+def test_f04_f12_preview_service(preview_case, tmp_path):
+    svc, result = preview_case
+    draft = svc.build_draft(svc.inspect_probe(result), Target.postgres("db", "public", "t"))
+    draft.id_rule = dict(mode="generated")
+    draft.fields[1]["write"] = False
+    draft.fields[2].update(type="array<object>", storage="item_json_text")
+    draft.derived = [dict(function="calc", inputs=["v"], type="int32", nullable=False, path=["a", "b"])]
+    draft.functions = "def calc(v): return int(v)+10"
+    positions = [("part-00002", 2), ("part-00001", 1)]
+    p = svc.preview_draft(draft, positions=positions)
+    assert [r.source.pos for r in p.rows] == positions
+    assert p.rows[0].document["a"]["b"] == 11 and p.rows[0].document["_id"] == "<generated-v1>"
+    assert p.physical_types["items"] == "TEXT[]" and p.physical_types["a"] == "JSONB"
+    assert p.rows[0].document["a.b"] == "0011"
+    assert "1.0000000000000000001" in p.rows[0].document["items"][0]
+    assert not svc.list_runs().items
+    conn = Connection.direct("fake")
+    review = svc.check_target(draft, connection=conn)
+    plan = svc.approve_plan(
+        draft, connection=conn, review_id=review.review_id, reviewer="review", request_id="approve"
+    )
+    run = svc.create_run(plan.plan_id, request_id="create")
+    draft.functions = "def calc(v): return 0"
+    raw = IngestionService(control=svc._store.control, work_root=tmp_path)
+    before = raw.get_run(run.run_id)
+    a = raw.preview(run.run_id, positions=positions)
+    assert a == raw.preview(run.run_id, positions=positions)
+    assert a.rows[0].document == p.rows[0].document | {
+        "_id": generated_key(run.run_id, positions[0]),
+        "run_id": run.run_id,
+    }
+    assert raw.get_run(run.run_id) == before
+
+
+def test_f12_panel_actions(preview_case, tmp_path):
+    svc, result = preview_case
+    box = notebook_ui(svc, probe_result=result)
+    p = box.panel
+    assert not p.draft and not p.secret.value
+    p.backend.value = "postgresql"
+    p.name.value = "records"
+    p.database.value = "db"
+    p.secret.value = "credential-never-echo"
+    p.reviewer.value = "r"
+    p.load.click()
+    assert p.draft.fields[0]["path"] == ["a.b"]
+    p.search.value = "items"
+    assert len(p.selection.options) == 1
+    p.selection.value = (2,)
+    p.storage.value = "item_json_text"
+    p.apply_storage.click()
+    assert p.draft.fields[2]["storage"] == "item_json_text"
+    p.search.value = ""
+    p.selection.value = (0, 1)
+    original = p.draft
+    p.parent.value = '["items"]'
+    p.move.click()
+    assert p.draft is original
+    p.parent.value = '["obj"]'
+    p.move.click()
+    assert [f["path"] for f in p.draft.fields[:2]] == [["obj", "a.b"], ["obj", "v"]]
+    p.selection.value = (1,)
+    p.skip.click()
+    assert not p.draft.fields[1]["write"]
+    p.selection.value = (1,)
+    p.write.click()
+    assert p.draft.fields[1]["write"]
+    p.preview.click()
+    assert (
+        "预计写入" in p.output.value
+        and str(2**127) in p.output.value
+        and "1.0000000000000000001" in p.output.value
+    )
+    p.check.click()
+    assert not p.approve.disabled and "ordered_actions" in p.output.value
+    p.name.value = "other"
+    assert not p.review and p.approve.disabled
+    p.check.click()
+    p.approve.click()
+    assert p.plan and not svc.list_runs().items
+    p.create.click()
+    assert svc.get_run(p.run_id.value).status == Status.PREPARED
+    p.reopen.click()
+    assert "预计写入" in p.output.value
+    assert p.secret.value not in p.output.value
+    new = notebook_ui(svc, probe_result=result).panel
+    assert not p.active and not p.listeners
+    p.observation.value = "not active"
+    assert p.draft
+    new.input.value = "another"
+    assert not new.draft
+
+
+def test_f12_stale_and_sample(preview_case, tmp_path):
+    svc, full = preview_case
+    result = run_probe(
+        [f["path"] for f in full["input_binding"]],
+        tmp_path / "out",
+        dataset_name="sample",
+        mode="sample",
+        sample_percent=100,
+        catalog=str(tmp_path / "metadata.duckdb"),
+    )
+    p = notebook_ui(svc, probe_result=result, connection=Connection.alias("test")).panel
+    p.connection_mode.value = "direct"
+    p.name.value = "n"
+    p.database.value = "db"
+    p.load.click()
+    assert "Sample" in p.summary.value
+    p.preview.click()
+    assert "预计写入" in p.output.value
+    p.check.click()
+    assert p.approve.disabled
+
+    async def race():
+        results = []
+        p._dispatch(p.preview, lambda: "stale", results.append)
+        p.backend.value = "postgresql"
+        await asyncio.gather(*[t for t in asyncio.all_tasks() if t is not asyncio.current_task()])
+        assert not results and not p.preview.disabled
+
+    asyncio.run(race())
+    p.observation.value = full["observation_id"]
+    assert not p.draft and not p.output.value
+
+
+def test_f01_bounded_records_restore_field_limit(tmp_path):
+    p = tmp_path / "p.csv"
+    p.write_text('k\n"a\nb\nc"\n')
+    old = csv.field_size_limit()
+    with SourceReader.open(
+        binding(p, ["k"], 1) | {"csv_max_record_chars": 5, "csv_max_field_chars": 100}
+    ) as r:
+        with pytest.raises(SourceError):
+            r.read_batch(3)
+    assert csv.field_size_limit() == old
+
+
+def test_f10_ownership_recovery():
+    s = State(Counts(2000)).start("start", 0, "old")
+    s = s.admit(1, "old", 700).settle(2, "old", inserted=700)
+    waiting = s.fail(3, "old", "TRANSIENT", now=100)
+    owned = waiting.reclaim("start", 4, "old", "new")
+    assert owned.retry_at == 105 and owned.end_record == 1000 and owned.consecutive == 1
+    with pytest.raises(ValueError):
+        owned.wake(5, "old", now=105)
+    assert owned.wake(5, "new", now=105).remaining() == 300
+
+
+def test_f12_preview_rejects_invalid_inputs(preview_case):
+    svc, result = preview_case
+    draft = svc.build_draft(svc.inspect_probe(result), Target.mongo("db", "records"))
+    draft.id_rule = {"mode": "generated"}
+    for pos in [[("other", 1)], [("part-00001", 0)], [("part-00001", 10)], [("part-00001", 1)] * 2]:
+        with pytest.raises(ValueError):
+            svc.preview_draft(draft, positions=pos)
+    draft.fields[2]["members"] = [{"path": "$/[]/n", "type": "int64"}]
+    assert svc.preview_draft(draft, limit=1).rows[0].error.path == ("items", 0, "n")
+    draft.fields[2]["members"] *= 2
+    assert not svc.validate_draft(draft).valid
+
+
+def test_f08_nested_temporal_policy():
+    d = "2020-01-01T00:00:00.000000001+08:00"
+    assert nested([d], "array<timestamp>").error.path == ("items", 0)
+    assert nested([d], "array<timestamp>", time_policy="utc_naive").document["items"] == [
+        datetime(2019, 12, 31, 16)
+    ]
+    assert (
+        nested(["2020-01-01"], "array<date>", pg=False, time_policy="utc_midnight")
+        .document["items"][0]
+        .tzinfo
+        == timezone.utc
+    )
+    assert nested([[d]], "array<array<timestamp>>", time_policy="utc_naive").error.path == ("items", 0, 0)
+
+
+def test_f03_frozen_function_single_bind(preview_case, tmp_path):
+    svc, r = preview_case
+    d = svc.build_draft(svc.inspect_probe(r), Target.postgres("db", "schema", "t"))
+    d.id_rule = {"mode": "python", "function": "pk", "inputs": ["a.b"]}
+    marker = tmp_path / "bind"
+    d.functions = f"from pathlib import Path\nPath({str(marker)!r}).touch(exist_ok=False)\ndef pk(v):return v"
+    assert svc.preview_draft(d, limit=1).rows[0].document["_id"] == "0000"
+
+
+def test_f02_f07_arrow_temporal_and_dependencies(tmp_path):
+    table = pa.table(
+        {
+            "key": ["0001"],
+            "m": ["input"],
+            "skip": [8],
+            "ns": pa.array([-1], type=pa.timestamp("ns", "UTC")),
+            "clock": pa.array([1999], type=pa.time64("ns")),
+            "span": pa.array([-1001], type=pa.duration("ns")),
+            "day": pa.array([1], type=pa.date32()),
+        }
+    )
+    path = tmp_path / "time.parquet"
+    pq.write_table(table, path)
+    rules = dict(
+        id_rule=dict(mode="source", type="string", source="key"),
+        target_identity=dict(backend="postgresql"),
+        policies=dict(null_tokens=[]),
+        fields=[
+            field(kind, source=k, path=[k])
+            for k, kind in [("clock", "time"), ("ns", "timestamptz"), ("span", "interval"), ("day", "date")]
+        ]
+        + [field(source=k, write=False) for k in ("skip", "key", "m")],
+        derived=[dict(path=["derived"], type="string", nullable=False, function="fn", inputs=["m"])],
+    )
+    names = readers.projection(rules)
+    assert names == set(table.column_names) - {"skip"}
+    with SourceReader.open(binding(path, table.column_names, 1), projection=names) as reader:
+        data = reader.read_batch(1)[0]
+    result = Transform(rules, {"fn": str.upper})(data)
+    assert result.document == {
+        "_id": "0001",
+        "run_id": None,
+        "derived": "INPUT",
+        "span": (0, 0, -1),
+        "day": date(1970, 1, 2),
+        "ns": datetime(1969, 12, 31, 23, 59, 59, 999999, timezone.utc),
+        "clock": time(0, 0, 0, 1),
+    }
+
+
+def test_f05_f06_item_text_exact_and_preserve_failure():
+    v = '[{"x":170141183460469231731687303715884105728,"low":1e-20,"k":"汉"}]'
+    encoded = nested(v, pg=False, storage="item_json_text")
+    assert encoded.document["items"] == [
+        '{"k":"汉","low":0.00000000000000000001,"x":170141183460469231731687303715884105728}'
+    ]
+    assert nested(v, pg=False).error.path == ("items", 0, "x")
+    assert nested('["[1]"]', storage="item_json_text").error.code == "ITEM_NOT_CONTAINER"
+    assert nested('[{"n":true,"n":false}]', storage="item_json_text").error.code == "DUPLICATE_KEY"
+    assert nested('["{\\"n\\":1}"]', "array<object>").document["items"] == [{"n": 1}]
+
+
+def test_f11_no_duplicate_suppression():
+    f = transform([field()], dict(mode="source", type="string", source="id"))
+    data = [row(value, index, id="A") for index, value in enumerate(["1", "1", "9"], 1)]
+    results, err = prefix(map(f, data), "quarantine")
+    assert not err
+    assert [(r.source.pos.record_index, r.document["items"]) for r in results] == [
+        (1, "1"),
+        (2, "1"),
+        (3, "9"),
+    ]
+
+
+def test_f12_invalid_form_and_credential_isolation(preview_case, monkeypatch):
+    svc, full = preview_case
+    panel = notebook_ui(svc, probe_result=full, connection=Connection.direct("do-not-render")).panel
+    panel.database.value = "db"
+    panel.name.value = "name"
+    panel.load.click()
+    panel.key.value = "{"
+    panel.check.click()
+    assert panel.status.value and not panel.review and panel.approve.disabled
+    panel.key.value = '{"mode":"generated"}'
+
+    def fail(*args, **kw):
+        raise ValueError("do-not-render")
+
+    monkeypatch.setattr(svc, "check_target", fail)
+    panel.check.click()
+    assert not panel.check.disabled and "do-not-render" not in panel.status.value + panel.output.value
+
+
+def test_f11_pause_before_transient_requires_publication():
+    running = State(Counts(10)).start("start", 0, "owner")
+    requested = running.pause(running.revision)
+    waiting = requested.fail(requested.revision, "owner", "TRANSIENT", now=100)
+    assert waiting.status == Status.RETRY_WAIT and waiting.owner_id == "owner"
+    assert waiting.pause_requested and waiting.retry_at == 105
+    awake = waiting.wake(waiting.revision, "owner", now=100)
+    assert awake.retries == waiting.retries and awake.consecutive == waiting.consecutive
+    assert awake.boundary(awake.revision, "owner", published=False) == awake
+    with pytest.raises(ValueError):
+        awake.admit(awake.revision, "owner", 1)
+    done = awake.boundary(awake.revision, "owner", published=True)
+    assert done.status == Status.PAUSED and done.reason == "USER" and done.owner_id is None
+
+
+def test_f01_quote_none_escape_delimiter_and_backslash(tmp_path):
+    path = tmp_path / "unquoted.csv"
+    path.write_bytes(b"id,a\\,b\r\n1,a\\,b\r\n2,C:\\\\data\\\\x\r\n3,\"quoted\"")
+    b = binding(path, ["id", "a,b"], 3, "\\")
+    b["parser"]["quote"] = ""
+    with SourceReader.open(b) as reader:
+        first, = reader.read_batch(1)
+        assert first.values == {"id": "1", "a,b": "a,b"}
+        cursor = reader.cursor
+        tail = reader.read_batch(2)
+    assert [r.values["a,b"] for r in tail] == [r"C:\data\x", '"quoted"']
+    assert not any(r.error for r in [first, *tail])
+    with SourceReader.open(b, cursor) as reader:
+        assert reader.read_batch(2) == tail
+
+
+def test_f02_column_materialization_routes():
+    # Fail if a plain column is indexed at all, even if it bypasses _arrow_value.
+    calls = []
+
+    class BulkOnly:
+        def __init__(self, values):
+            self.values = values
+            self.type = values.type
+
+        def to_pylist(self):
+            calls.append(self.type)
+            return self.values.to_pylist()
+
+    arrays = {
+        "i": BulkOnly(pa.array([1, None])),
+        "text": BulkOnly(pa.array(["a", "b"])),
+        "decimal": BulkOnly(pa.array([Decimal("1.2300"), None])),
+        "lists": BulkOnly(pa.array([[[1, None], []], None])),
+        "fixed": BulkOnly(pa.array([[1, 2], None], type=pa.list_(pa.int32(), 2))),
+        "ts": pa.array([[[-1]], None], type=pa.large_list(pa.list_(pa.timestamp("ns", "UTC")))),
+        "map": pa.array([[[("k", 1), ("k", 2)]], None], type=pa.list_(pa.map_(pa.string(), pa.int64()))),
+        "obj": pa.array([[{"d": 1}], None], type=pa.list_(pa.struct([("d", pa.date32())]))),
+        "clock": pa.array([1001, None], type=pa.time64("ns")),
+        "span": pa.array([-1, None], type=pa.duration("ns")),
+        "interval": pa.array([(1, 2, 3), None], type=pa.month_day_nano_interval()),
+    }
+
+    class Batch:
+        num_rows = 2
+        column = staticmethod(arrays.__getitem__)
+
+    a, b = readers._materialize(Batch(), list(arrays))
+    assert calls == [col.type for col in arrays.values() if isinstance(col, BulkOnly)]
+    assert a["i"] == 1 and a["lists"] == [[1, None], []] and a["fixed"] == [1, 2]
+    assert a["decimal"] == Decimal("1.2300")
+    assert a["ts"] == [[ArrowTime("timestamp", -1, "ns", "UTC")]]
+    assert isinstance(a["map"][0], MapEntries) and a["map"][0] == [("k", 1), ("k", 2)]
+    assert a["obj"] == [{"d": ArrowTime("date", 1, "d")}]
+    assert a["clock"] == ArrowTime("time", 1001, "ns")
+    assert a["span"] == ArrowTime("duration", -1, "ns")
+    assert a["interval"] == {"months": 1, "days": 2, "nanoseconds": 3}
+    assert b == dict.fromkeys(arrays) | {"text": "b"}
+
+
+def test_f12_switch_target_before_field_edit(preview_case):
+    service, report = preview_case
+    panel = notebook_ui(service, probe_result=report).panel
+    panel.database.value = "sample"
+    panel.name.value = "records"
+    panel.load.click()
+    assert panel.draft.target.backend == "mongodb"
+    warnings = service.validate_draft(panel._snapshot()).warnings
+    assert warnings and all(name in panel.summary.value for name in warnings)
+
+    def edit(kind):
+        panel.selection.value = (1,)
+        panel.editor.value = json.dumps(panel.draft.fields[1] | {"type": kind})
+        panel.save.click()
+
+    for kind in ("date", "timestamp"):
+        panel.backend.value = "postgresql"
+        edit(kind)
+        assert panel.draft.target == Target.postgres("sample", "public", "records")
+        assert panel.draft.fields[1]["type"] == kind
+        panel.backend.value = "mongodb"
+        previous = panel.draft
+        edit("date")
+        assert panel.draft is previous and "BSON" in panel.status.value
+        edit("datetime")
+        assert panel.draft.target == Target.mongo("sample", "records")
+        assert panel.draft.fields[1]["type"] == "datetime"
+
+
+def test_f08_member_policy_without_type(preview_case):
+    service, report = preview_case
+    draft = service.build_draft(service.inspect_probe(report), Target.postgres("db", "public", "t"))
+    draft.id_rule = {"mode": "generated"}
+    draft.fields[2]["members"] = [{"path": "$/[]/time", "time_policy": "utc_naive"}]
+    assert service.validate_draft(draft).errors == ("Member time_policy requires an explicit type",)
+    with pytest.raises(ValueError, match="time_policy requires an explicit type"):
+        service.preview_draft(draft)
