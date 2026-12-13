@@ -1,40 +1,38 @@
+"""Only explicitly trusted source is evaluated. This is not a sandbox."""
 import inspect
-import sys
-import tokenize
-from collections.abc import Sequence
 from pathlib import Path
-from types import ModuleType
-from uuid import uuid4
 
-from .models import PythonCall, PythonSource
+from .models import digest
 
 
-def load_and_validate_python(
-    python_file: Path,
-    calls: Sequence[PythonCall],
-) -> PythonSource:
-    if python_file.suffix != ".py":
-        raise ValueError(f"Expected a local .py file: {python_file}")
-    path = python_file.resolve(strict=True)
-    with tokenize.open(path) as stream:
-        source = stream.read()
-
-    module = ModuleType(f"_ingestion_functions_{uuid4().hex}")
-    module.__file__ = str(path)
-    sys.modules[module.__name__] = module
+def bind_source(source, calls):
+    namespace = {}
     try:
-        exec(compile(source, str(path), "exec"), vars(module))
+        exec(compile(source, "<approved functions>", "exec"), namespace)
         for call in calls:
-            fn = vars(module).get(call.function)
-            if not callable(fn):
-                raise ValueError(f"{path}: {call.function!r} is missing or is not callable")
-            try:
-                inspect.signature(fn).bind(*([None] * len(call.inputs)))
-            except (TypeError, ValueError) as error:
-                raise ValueError(
-                    f"{path}: {call.function!r} does not accept "
-                    f"{len(call.inputs)} positional input(s): {error}"
-                ) from error
-    finally:
-        del sys.modules[module.__name__]
-    return PythonSource(filename=str(path), source=source)
+            fn = namespace[call["function"]]
+            inspect.signature(fn).bind(*([None] * len(call["inputs"])))
+            if inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+                raise ValueError
+    except Exception:
+        raise ValueError("Invalid trusted function or positional signature") from None
+    return namespace
+
+
+def snapshot(draft, calls, python_file):
+    if not calls:
+        return None
+    text = Path(python_file).read_bytes().decode("utf-8") if python_file is not None else draft.functions
+    bind_source(text, calls)
+    return {"source": text, "sha256": digest(text)}
+
+
+def reopen_functions(plan):
+    payload = plan.payload
+    frozen = payload["functions"]
+    if not frozen:
+        return {}
+    if digest(frozen["source"]) != frozen["sha256"]:
+        raise ValueError("Function digest mismatch")
+    calls = [r for r in [payload["id_rule"], *payload["derived"]] if r.get("function")]
+    return bind_source(frozen["source"], calls)
