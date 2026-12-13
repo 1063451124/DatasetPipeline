@@ -231,3 +231,18 @@ class ArrowTime(NamedTuple):
 
 class MapEntries(list):
     """Ordered Arrow MAP pairs. Do not silently collapse duplicate keys into a dict."""
+
+
+@dataclass(frozen=True)
+class Outcome:
+    result: Result
+    kind: str
+    code: str = ""
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    outstanding: tuple[SourcePos, ...]
+    conflicts: dict[SourcePos, dict]
+    verified: int
+    unchecked: int

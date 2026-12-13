@@ -1,4 +1,5 @@
 """Pure structural review. No target I/O or SQL execution."""
+
 from dataclasses import asdict, dataclass, replace
 from typing import Protocol
 
@@ -34,17 +35,35 @@ class Snapshot:
     primary_key: tuple[str, ...] = ("_id",)
     nonempty: bool = False
     blockers: tuple[str, ...] = ()
+    options_digest: str = ""
+    evidence: str = ""
+    validator_types: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    wire_version: int = 0
 
 
 class TargetAdapter(Protocol):
     def inspect(self, target: Target, connection: Connection) -> Snapshot: ...
 
+    def bind(self, connection, rules, options, recorded=None, *, apply=False, checkpoint=None): ...
+
 
 INTEGERS = ("SMALLINT", "INTEGER", "BIGINT")
-PG_TYPES = {"string": "TEXT", "boolean": "BOOLEAN", "float64": "DOUBLE PRECISION",
-            "int8": "SMALLINT", "int16": "SMALLINT", "uint8": "SMALLINT", "uint16": "INTEGER",
-            "int32": "INTEGER", "int64": "BIGINT", "date": "DATE", "time": "TIME",
-            "timestamp": "TIMESTAMP", "timestamptz": "TIMESTAMPTZ", "interval": "INTERVAL"}
+PG_TYPES = {
+    "string": "TEXT",
+    "boolean": "BOOLEAN",
+    "float64": "DOUBLE PRECISION",
+    "int8": "SMALLINT",
+    "int16": "SMALLINT",
+    "uint8": "SMALLINT",
+    "uint16": "INTEGER",
+    "int32": "INTEGER",
+    "int64": "BIGINT",
+    "date": "DATE",
+    "time": "TIME",
+    "timestamp": "TIMESTAMP",
+    "timestamptz": "TIMESTAMPTZ",
+    "interval": "INTERVAL",
+}
 
 
 CONTAINERS = {"array", "object", "map", "json"}
@@ -103,8 +122,10 @@ def projection_type(rule, pg):
 def projected(rules, before):
     pg = before.target.backend == "postgresql"
     key = "int64" if rules["id_rule"]["type"] == "integer" else "string"
-    cols = {"_id": Column("_id", _physical(key, pg), False),
-            "run_id": Column("run_id", _physical("string", pg), False)}
+    cols = {
+        "_id": Column("_id", _physical(key, pg), False),
+        "run_id": Column("run_id", _physical("string", pg), False),
+    }
     for rule in [*rules["fields"], *rules["derived"]]:
         if not rule.get("write", True):
             continue
@@ -141,13 +162,15 @@ def _describe(target, action):
         return f"CREATE INDEX {_quote(idx['name'])} ON {table} ({', '.join(keys)})"
     col = action["column"]
     verb = "ADD COLUMN" if op == "add" else "ALTER COLUMN"
-    return f"ALTER TABLE {table} {verb} {_quote(col['name'])} " + (
-        "TYPE " if op == "widen" else "") + col["physical"]
+    return (
+        f"ALTER TABLE {table} {verb} {_quote(col['name'])} "
+        + ("TYPE " if op == "widen" else "")
+        + col["physical"]
+    )
 
 
 def _wider(wide, narrow):
-    return (wide in INTEGERS and narrow in INTEGERS
-            and INTEGERS.index(wide) > INTEGERS.index(narrow))
+    return wide in INTEGERS and narrow in INTEGERS and INTEGERS.index(wide) > INTEGERS.index(narrow)
 
 
 def _column_diff(old, new, pg, actions, errors):
@@ -163,6 +186,8 @@ def _column_diff(old, new, pg, actions, errors):
             else:
                 errors.append(f"Required addition {name}")
             continue
+        if not pg and name == "_id" and prev.physical == "dynamic":
+            continue
         if name in SYSTEM_COLUMNS and prev.nullable:
             continue  # Diagnosed by the system-column check.
         # A PG catalog can describe JSONB but cannot infer the approved JSON shape.
@@ -170,8 +195,12 @@ def _column_diff(old, new, pg, actions, errors):
             prev = replace(prev, semantics=col.semantics)
         if prev == col:
             continue
-        if (pg and name not in SYSTEM_COLUMNS and _wider(col.physical, prev.physical)
-                and replace(prev, physical=col.physical) == col):
+        if (
+            pg
+            and name not in SYSTEM_COLUMNS
+            and _wider(col.physical, prev.physical)
+            and replace(prev, physical=col.physical) == col
+        ):
             actions.append({"op": "widen", "column": asdict(col)})
         else:
             errors.append(f"Incompatible column {name}")
@@ -183,10 +212,19 @@ def diff(before: Snapshot, after: Snapshot):
     old = {c.name: c for c in before.columns}
     new = {c.name: c for c in after.columns}
     pg = before.target.backend == "postgresql"
-    if (before.target, before.instance, before.object_id) != (after.target, after.instance, after.object_id):
+    if (before.target, before.instance, before.object_id) != (
+        after.target,
+        after.instance,
+        after.object_id,
+    ):
         errors.append("Target identity changed")
-    if (not before.instance or "://" in before.instance or before.object_id == ""
-            or not pg and before.target.backend != "mongodb"):
+    if (
+        not before.instance
+        or "://" in before.instance
+        or before.object_id == ""
+        or not pg
+        and before.target.backend != "mongodb"
+    ):
         errors.append("Unknown target")
     if before.nonempty != after.nonempty:
         errors.append("Unexpected data state change")
@@ -206,12 +244,20 @@ def diff(before: Snapshot, after: Snapshot):
         _column_diff(old, new, pg, actions, errors)
     existing = {i.name: i for i in before.indexes}
     for idx in before.indexes:
-        if idx not in after.indexes or idx.unique and idx.keys != (("_id", 1),):
+        if idx not in after.indexes or pg and idx.unique and idx.keys != (("_id", 1),):
             errors.append(f"Changed or unsupported index {idx.name}")
     for idx in after.indexes:
         if idx.name not in existing:
-            if (not idx.keys or idx.unique or idx.condition is not None or idx.method != "btree"
-                    or any(k not in new or d not in (-1, 1) for k, d in idx.keys)):
+            if (
+                not idx.keys
+                or idx.unique
+                or idx.condition is not None
+                or idx.method != "btree"
+                or any(
+                    (k not in new and (pg or k.split(".")[0] not in new)) or d not in (-1, 1)
+                    for k, d in idx.keys
+                )
+            ):
                 errors.append(f"Unsupported index {idx.name}")
             else:
                 actions.append({"op": "index", "index": asdict(idx)})
@@ -231,8 +277,11 @@ def review_snapshot(rules, target, before):
             errors.append(f"Cannot omit {name}")
         if name in desired:
             requested = desired[name]
-            if (target.backend == "postgresql" and name not in SYSTEM_COLUMNS
-                    and _wider(col.physical, requested.physical)):
+            if (
+                target.backend == "postgresql"
+                and name not in SYSTEM_COLUMNS
+                and _wider(col.physical, requested.physical)
+            ):
                 requested = replace(requested, physical=col.physical)
             desired[name] = replace(requested, omittable=col.omittable)
     columns.update(desired)
@@ -243,6 +292,8 @@ def review_snapshot(rules, target, before):
         idx = Index(index["name"], tuple(map(tuple, index["keys"])))
         if idx not in indexes:
             indexes.append(idx)
+    if target.backend == "mongodb" and before.wire_version:
+        errors.extend(_mongo_projection(rules, before, desired, indexes))
     after = replace(before, columns=tuple(columns.values()), indexes=tuple(indexes))
     actions, blocked = diff(before, after)
     blockers = blocked + tuple(errors)
@@ -251,9 +302,54 @@ def review_snapshot(rules, target, before):
         impact = "blocked"
     elif actions:
         impact = "DDL locks required" if target.backend == "postgresql" else "collection or index change"
-    changes = {"before": asdict(before), "after": asdict(after), "impact": impact,
-               "ordered_actions": [] if blockers else actions}
+    changes = {
+        "before": asdict(before),
+        "after": asdict(after),
+        "impact": impact,
+        "ordered_actions": [] if blockers else actions,
+    }
     identity = dict(asdict(target), instance=before.instance, object_id=before.object_id)
     revision = digest(canonical([rules, identity, changes, blockers]))
     ddl = tuple(_describe(target, a) for a in changes["ordered_actions"])
     return TargetReview(revision, canonical(identity), canonical(changes), blockers, ddl)
+
+
+def _mongo_projection(rules, before, desired, indexes):
+    paths = [r["path"] for r in rules["fields"] + rules["derived"] if r.get("write", True)]
+    indexed = {k for idx in indexes for k, _ in idx.keys}
+    for path in paths:
+        if any("." in k or k.startswith("$") for k in path):
+            if (
+                before.wire_version < 13
+                or ".".join(path) in indexed
+                or any(k.count(".") >= 255 for k in path)
+            ):
+                yield f"Explicit alias required for {path}"
+    for idx in rules["indexes"]:
+        if any(i.name != idx["name"] and i.keys == tuple(map(tuple, idx["keys"])) for i in indexes):
+            yield f"Index keys already bound under a different name: {idx['name']}"
+        for key, _ in idx["keys"]:
+            if key not in SYSTEM_COLUMNS and not any(
+                key.split(".") == p[: len(key.split("."))] for p in paths
+            ):
+                yield f"Unapproved index path {key}"
+    for key, types in before.validator_types:
+        if key not in desired:
+            if "required" in types:
+                yield f"Validator requires {key}"
+            continue
+        kind = desired[key].physical
+        physical = {
+            "int64": "long",
+            "float64": "double",
+            "boolean": "bool",
+            "datetime": "date",
+            "map": "object",
+        }.get(kind, kind)
+        if kind.startswith(("int", "uint")) and kind != "int64":
+            physical = "int"
+        if kind.startswith("array<"):
+            physical = "array"
+        allowed = set(types) - {"required"}
+        if allowed and physical != "json" and physical not in allowed:
+            yield f"Validator type conflict {key}"

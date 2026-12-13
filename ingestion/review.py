@@ -264,6 +264,22 @@ def check_target(draft, adapter, connection, python_file=None):
 def approve_plan(store, draft, adapter, connection, review_id, reviewer, request_id,
                  python_file=None, plan_path=None):
     _require(all(isinstance(x, str) and x.strip() for x in (reviewer, request_id)), "Missing approval ID")
+    # A committed request replays against its original evidence, even after DDL or a T6 cache hit.
+    previous = store.approval(request_id)
+    if previous:
+        payload = previous.payload
+        identity = payload.pop("target_identity")
+        changes = payload.pop("approved_changes")
+        original = digest(canonical([payload, identity, changes, []]))
+        same = (payload == normalize(draft, python_file)
+                and draft.target == Target.from_identity(identity)
+                and previous.based_on_plan_id == draft.based_on_plan_id
+                and previous.reviewer == reviewer
+                and digest(canonical([original, draft.based_on_plan_id])) == review_id)
+        _require(same, "Approval request conflict")
+        if plan_path is not None:
+            export_plan(previous, plan_path)
+        return previous
     probe_adapter.verify_inspection(store, draft.inspection)
     rules, review = check_target(draft, adapter, connection, python_file)
     _require(not review.blockers, f"Blocked target: {review.blockers}")

@@ -1,4 +1,5 @@
 """Short control transactions. Catalog owns all source and observation SQL."""
+
 import json
 import sys
 import time
@@ -56,8 +57,12 @@ def _plan(row, pg):
         raise KeyError("Unknown plan")
     payload = _decode(row[5], pg)
     plan = Plan(*row[:5], canonical(payload), *row[6:])
-    if (plan.plan_digest != digest(plan.plan_json) or payload["format_version"] != plan.plan_version
-            or plan.plan_version != 2 or payload["source_binding"]["observation_id"] != plan.observation_id):
+    if (
+        plan.plan_digest != digest(plan.plan_json)
+        or payload["format_version"] != plan.plan_version
+        or plan.plan_version != 2
+        or payload["source_binding"]["observation_id"] != plan.observation_id
+    ):
         raise ValueError("Invalid stored plan")
     return plan
 
@@ -67,8 +72,11 @@ class MetadataStore:
         import duckdb
         from dataset_catalog import open_catalog
 
-        if (sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 10)
-                or duckdb.__version__.split(".")[:2] != ["1", "5"]):
+        if (
+            sys.implementation.name != "cpython"
+            or sys.version_info[:2] != (3, 10)
+            or duckdb.__version__.split(".")[:2] != ["1", "5"]
+        ):
             raise RuntimeError("Requires CPython 3.10 and DuckDB 1.5.x")
         self.pg = control.mode == "postgres"
         self.control = control
@@ -76,6 +84,7 @@ class MetadataStore:
             Path(control.value).parent.mkdir(parents=True, exist_ok=True)
         if self.pg and not control.value.startswith(("postgres://", "postgresql://")):
             from dataset_catalog.postgres_store import PostgresCatalog
+
             self.catalog = PostgresCatalog(control.value)
         else:
             self.catalog = open_catalog(control.value)
@@ -92,6 +101,7 @@ class MetadataStore:
 
     def _lock(self):
         from filelock import FileLock
+
         return nullcontext() if self.pg else FileLock(self.control.value + ".probe.lock", timeout=30)
 
     def catalog_call(self, method, *args):
@@ -107,6 +117,7 @@ class MetadataStore:
     def _session(self, write=False):
         if self.pg:
             import psycopg
+
             try:
                 connection = psycopg.connect(self.control.value)
             except psycopg.Error as exc:
@@ -115,6 +126,7 @@ class MetadataStore:
                 yield lambda sql, args=(): con.execute(sql.replace("?", "%s"), args)
             return
         import duckdb
+
         path = self.control.value.replace("'", "''")
         mode = "" if write else " (READ_ONLY)"
         with self._lock(), duckdb.connect(":memory:") as con:
@@ -125,7 +137,7 @@ class MetadataStore:
                 except duckdb.IOException as exc:
                     if "lock" not in str(exc).lower() or attempt == 9:
                         raise
-                    time.sleep(.1 * (attempt + 1))
+                    time.sleep(0.1 * (attempt + 1))
             con.execute("USE catalog_db")
             con.execute("BEGIN")
             yield con.execute
@@ -141,17 +153,37 @@ class MetadataStore:
         if plan.based_on_plan_id:
             parent = self.get_plan(plan.based_on_plan_id).payload["target_identity"]
             target = payload["target_identity"]
-            if (Target.from_identity(parent) != Target.from_identity(target)
-                    or parent["instance"] != target["instance"]
-                    or (parent["object_id"] and target["object_id"] and parent["object_id"] != target["object_id"])):
+            if (
+                Target.from_identity(parent) != Target.from_identity(target)
+                or parent["instance"] != target["instance"]
+                or (
+                    parent["object_id"]
+                    and target["object_id"]
+                    and parent["object_id"] != target["object_id"]
+                )
+            ):
                 raise ValueError("Incompatible parent plan target")
-        args = (plan.plan_id, plan.observation_id, plan.based_on_plan_id, plan.approval_request_id,
-                plan.plan_version, _encode(payload, self.pg), plan.plan_digest, plan.reviewer)
+        args = (
+            plan.plan_id,
+            plan.observation_id,
+            plan.based_on_plan_id,
+            plan.approval_request_id,
+            plan.plan_version,
+            _encode(payload, self.pg),
+            plan.plan_digest,
+            plan.reviewer,
+        )
         with self._session(write=True) as q:
-            q(f"""INSERT INTO metadata.ingestion_plans ({PLAN},created_at)
-                  VALUES (?,?,?,?,?,?,?,?,now()) ON CONFLICT DO NOTHING""", args)
-            rows = q(f"""SELECT {PLAN} FROM metadata.ingestion_plans
-                         WHERE approval_request_id=? OR plan_id=?""", [args[3], args[0]]).fetchall()
+            q(
+                f"""INSERT INTO metadata.ingestion_plans ({PLAN},created_at)
+                  VALUES (?,?,?,?,?,?,?,?,now()) ON CONFLICT DO NOTHING""",
+                args,
+            )
+            rows = q(
+                f"""SELECT {PLAN} FROM metadata.ingestion_plans
+                         WHERE approval_request_id=? OR plan_id=?""",
+                [args[3], args[0]],
+            ).fetchall()
             if len(rows) != 1:
                 raise ValueError("Plan identity conflict")
             saved = _plan(rows[0], self.pg)
@@ -164,20 +196,35 @@ class MetadataStore:
         options = {} if options is None else dict(options)
         if not isinstance(request_id, str) or not request_id.strip():
             raise ValueError("Missing create request ID")
-        if options.keys() - {"package_rows", "max_bytes", "workers", "max_rejected"}:
+        if options.keys() - {"package_rows", "max_bytes", "workers", "max_rejected", "max_document_bytes"}:
             raise ValueError("Unknown run option")
         for name, value in options.items():
             if type(value) is not int or value < (0 if name == "max_rejected" else 1):
                 raise ValueError("Invalid run option")
+        options.setdefault("package_rows", 4096)
+        options.setdefault("max_bytes", 32 << 20)
+        options.setdefault("max_document_bytes", 8 << 20)
+        if options["max_document_bytes"] > min(options["max_bytes"], 16 << 20):
+            raise ValueError("Invalid BSON document budget")
         options.update(expected=sum(p["expected_rows"] for p in parts), format_version=2)
         cursor = {"partition_id": parts[0]["partition_id"], "record_index": 1}
         with self._session(write=True) as q:
-            q("""INSERT INTO metadata.ingestion_runs (run_id,plan_id,create_request_id,status,reason_code,
+            q(
+                """INSERT INTO metadata.ingestion_runs (run_id,plan_id,create_request_id,status,reason_code,
                  options_json,cursor_and_schema_json,stats_and_error_json,created_at,updated_at)
                  VALUES (?,?,?,'prepared','NEW',?,?,?,now(),now()) ON CONFLICT DO NOTHING""",
-              (uuid4().hex, plan_id, request_id, _encode(options, self.pg), _encode(cursor, self.pg), '{}'))
-            row = q(f"SELECT {RUN} FROM metadata.ingestion_runs r WHERE create_request_id=?",
-                    [request_id]).fetchone()
+                (
+                    uuid4().hex,
+                    plan_id,
+                    request_id,
+                    _encode(options, self.pg),
+                    _encode(cursor, self.pg),
+                    "{}",
+                ),
+            )
+            row = q(
+                f"SELECT {RUN} FROM metadata.ingestion_runs r WHERE create_request_id=?", [request_id]
+            ).fetchone()
             if not row or row[1] != plan_id or _decode(row[5], self.pg) != options:
                 raise ValueError("Run request conflict")
         return self._summary(row)
@@ -186,9 +233,18 @@ class MetadataStore:
         options, cursor, stats = (_decode(row[i], self.pg) for i in (5, 6, 8))
         budget = None if row[3] == Status.PREPARED else cursor.get("budget")
         counts = [stats.get(k, 0) for k in ("read", "inserted", "skipped", "rejected")]
-        return RunSummary(*row[:3], Status(row[3]), row[4], stats.get("phase", "prepared"),
-                          *counts, options["expected"] - counts[0], stats.get("outstanding", counts[3]),
-                          stats.get("unchecked_skipped", 0), budget, stats.get("retry_at"))
+        return RunSummary(
+            *row[:3],
+            Status(row[3]),
+            row[4],
+            stats.get("phase", "prepared"),
+            *counts,
+            options["expected"] - counts[0],
+            stats.get("outstanding", counts[3]),
+            stats.get("unchecked_skipped", 0),
+            budget,
+            stats.get("retry_at"),
+        )
 
     def get_run(self, run_id):
         with self._session() as q:
@@ -209,25 +265,88 @@ class MetadataStore:
                 args.append(value.value if isinstance(value, Status) else value)
         with self._session() as q:
             count = q("SELECT count(*) " + sql, args).fetchone()[0]
-            rows = q(f"SELECT {RUN} {sql} ORDER BY r.created_at DESC,r.run_id LIMIT ? OFFSET ?",
-                     [*args, limit, offset]).fetchall()
+            rows = q(
+                f"SELECT {RUN} {sql} ORDER BY r.created_at DESC,r.run_id LIMIT ? OFFSET ?",
+                [*args, limit, offset],
+            ).fetchall()
         return Page(tuple(self._summary(row) for row in rows), count)
 
     def update_run(self, run_id, revision, expected_owner, **changes):
-        allowed = {"status", "reason_code", "owner_id", "pause_requested", "cursor_and_schema_json",
-                   "pending_json", "stats_and_error_json", "finished_at"}
+        allowed = {
+            "status",
+            "reason_code",
+            "owner_id",
+            "pause_requested",
+            "cursor_and_schema_json",
+            "pending_json",
+            "stats_and_error_json",
+            "finished_at",
+        }
         if "status" in changes:
             changes["status"] = Status(changes["status"]).value
         if not changes or changes.keys() - allowed:
             raise ValueError("Invalid run patch")
         sets = ", ".join(f"{k}=?" for k in changes)
-        args = [_encode(v, self.pg) if k.endswith("_json") and v is not None else v
-                for k, v in changes.items()]
+        args = [
+            _encode(v, self.pg) if k.endswith("_json") and v is not None else v for k, v in changes.items()
+        ]
         with self._session(write=True) as q:
-            row = q(f"""UPDATE metadata.ingestion_runs SET {sets}, revision=revision+1, updated_at=now()
+            row = q(
+                f"""UPDATE metadata.ingestion_runs SET {sets}, revision=revision+1, updated_at=now()
                         WHERE run_id=? AND revision=? AND owner_id IS NOT DISTINCT FROM ?
                           AND status <> 'completed'
-                        RETURNING revision""", [*args, run_id, revision, expected_owner]).fetchone()
+                        RETURNING revision""",
+                [*args, run_id, revision, expected_owner],
+            ).fetchone()
         if not row:
             raise ValueError("Stale revision or owner")
         return row[0]
+
+    def load_run(self, run_id):
+        with self._session() as q:
+            row = q(f"SELECT {RUN} FROM metadata.ingestion_runs r WHERE run_id=?", [run_id]).fetchone()
+        if not row:
+            raise KeyError("Unknown run")
+        return dict(
+            summary=self._summary(row),
+            owner=row[9],
+            pause=row[10],
+            **{
+                name: _decode(row[i], self.pg) if row[i] is not None else None
+                for i, name in enumerate(("options", "cursor", "pending", "stats"), 5)
+            },
+        )
+
+    def known_target(self, instance, object_id):
+        """Match only an observed UUID. An approved create action carries no such UUID."""
+        if not object_id:
+            return False
+        with self._session() as q:
+            for table, column in (
+                ("ingestion_runs", "cursor_and_schema_json"),
+                ("ingestion_plans", "plan_json"),
+            ):
+                if self.pg:
+                    doc = f"coalesce(({column}->>'{TAG}')::json,{column}::json)"
+
+                    def field(key):
+                        return f"({doc})->'target_identity'->>'{key}'"
+                else:
+
+                    def field(key):
+                        return f"json_extract_string({column}, '$.target_identity.{key}')"
+
+                if q(
+                    f"""SELECT 1 FROM metadata.{table}
+                         WHERE {field("instance")}=? AND {field("object_id")}=? LIMIT 1""",
+                    [instance, object_id],
+                ).fetchone():
+                    return True
+        return False
+
+    def approval(self, request):
+        with self._session() as q:
+            row = q(
+                f"SELECT {PLAN} FROM metadata.ingestion_plans WHERE approval_request_id=?", [request]
+            ).fetchone()
+        return _plan(row, self.pg) if row else None

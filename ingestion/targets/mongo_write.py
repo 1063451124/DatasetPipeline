@@ -1,0 +1,144 @@
+"""Ordered writes. Positions are always indices into the original pending package."""
+
+from ..models import Outcome
+
+ROW_ERRORS = {22, 52, 53, 55, 56, 57, 121, 171, 201, 357, 378, 10334, 11000, 16755}
+
+
+class OrderedWriter:
+    def __init__(self, col, projection, policies, hello, options):
+        self.col = col
+        self.projection = projection
+        self.compare = policies["check_conflicts"]
+        self.quarantine = policies["quarantine_write_errors"]
+        self.max_rows = min(options["package_rows"], hello["maxWriteBatchSize"])
+        self.max_bytes = min(options["max_bytes"], hello["maxMessageSizeBytes"] - 16384)
+        self.document_limit = options["max_document_bytes"]
+
+    def prepare(self, result):
+        return self.projection.prepare(result, self.document_limit)
+
+    def lookup(self, keys, *, values=True):
+        """Project complete parents, preserving literal dot keys and missing vs null."""
+        roots = {p[0] for p in self.projection.paths}
+        fields = {"_id": 1}
+        if values:
+            if any("." in k or k.startswith("$") for k in roots):
+                fields = {"run_id": 0}
+            else:
+                fields.update({k: 1 for k in roots})
+        found = {}
+        page = []
+        size = 0
+
+        def fetch():
+            for doc in self.col.find({"_id": {"$in": page}}, fields):
+                found[doc["_id"]] = doc
+
+        for key in keys:
+            length = len(key.encode()) + 24 if isinstance(key, str) else 24
+            if page and (len(page) >= 1000 or size + length > 12 << 20):
+                fetch()
+                page = []
+                size = 0
+            page.append(key)
+            size += length
+        if page:
+            fetch()
+        return found
+
+    def _duplicate(self, row, actual, recovery):
+        if self.compare or recovery:
+            if not self.projection.differences(row.document, actual):
+                return Outcome(row, "skipped", "RECOVERED_EQUAL" if recovery else "DUPLICATE_EQUAL")
+            if self.compare:
+                return Outcome(row, "conflict", "DUPLICATE_CONFLICT")
+        return Outcome(row, "skipped", "DUPLICATE_UNCHECKED")
+
+    def _insert(self, docs):
+        from pymongo.errors import BulkWriteError, ConnectionFailure, WriteConcernError, OperationFailure
+
+        try:
+            self.col.insert_many(docs, ordered=True)
+            return len(docs), None
+        except BulkWriteError as exc:
+            details = exc.details
+            errors = details.get("writeErrors", [])
+            if details.get("writeConcernErrors") or len(errors) != 1:
+                raise ConnectionError("UNCERTAIN") from None
+            err = errors[0]
+            index = err["index"]
+            if index != details.get("nInserted") or not 0 <= index < len(docs):
+                raise ConnectionError("UNCERTAIN") from None
+            if err["code"] == 11000 and (
+                err.get("keyPattern") == {"_id": 1}
+                or "keyPattern" not in err
+                and " index: _id_ dup key:" in err.get("errmsg", "")
+            ):
+                return index, "duplicate"
+            if err["code"] not in ROW_ERRORS:
+                raise ConnectionError("UNCERTAIN") from None
+            return index, "MONGO_" + str(err["code"])
+        except (ConnectionFailure, WriteConcernError):
+            raise ConnectionError("UNCERTAIN") from None
+        except OperationFailure as exc:
+            if exc.timeout or exc.has_error_label("RetryableWriteError"):
+                raise ConnectionError("UNCERTAIN") from None
+            raise
+
+    def _group(self, rows, indices, done, *, trigger=None):
+        groups = {}
+        for i in indices:
+            groups.setdefault(rows[i].document["_id"], []).append(i)
+        found = self.lookup(groups, values=self.compare)
+        if trigger is not None and trigger not in found:
+            raise ConnectionError("UNCERTAIN")
+        for key, actual in found.items():
+            for i in groups.pop(key):
+                done[i] = self._duplicate(rows[i], actual, False)
+        return groups
+
+    def write_batch(self, rows, done, *, recover=False):
+        """Fill confirmed slots in place. Unresolved slots survive a lost reply."""
+        todo = [i for i in range(len(rows)) if i not in done]
+        if recover:
+            found = self.lookup(rows[i].document["_id"] for i in todo)
+            for i in todo:
+                doc = found.get(rows[i].document["_id"])
+                if doc is not None:
+                    done[i] = self._duplicate(rows[i], doc, True)
+            todo = [i for i in todo if i not in done]
+        groups = None
+        while todo:
+            docs = [rows[i].document for i in todo]
+            count, reason = self._insert(docs)
+            for i in todo[:count]:
+                done[i] = Outcome(rows[i], "inserted")
+                if groups is not None:
+                    for j in groups.pop(rows[i].document["_id"])[1:]:
+                        done[j] = self._duplicate(rows[j], rows[i].document, False)
+            if reason is None:
+                break
+            failed = todo[count]
+            key = rows[failed].document["_id"]
+            if reason == "duplicate":
+                if groups is None:
+                    groups = self._group(rows, todo[count:], done, trigger=key)
+                else:
+                    found = self.lookup([key], values=self.compare)
+                    if key not in found:
+                        raise ConnectionError("UNCERTAIN")
+                    for i in groups.pop(key):
+                        done[i] = self._duplicate(rows[i], found[key], False)
+            elif not self.quarantine:
+                return failed, reason
+            else:
+                done[failed] = Outcome(rows[failed], "write", reason)
+                if groups is None:
+                    todo = todo[count + 1 :]
+                    continue
+                groups[key].pop(0)
+                if not groups[key]:
+                    del groups[key]
+            todo = sorted(group[0] for group in groups.values())
+        return len(rows), None
