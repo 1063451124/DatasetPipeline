@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import functions, probe_adapter
+from .nested import member_tree
 from .models import Plan, PlanDraft, Target, Validation, canonical, digest
 from .targets.common import array_parts, projection_type, review_snapshot, type_parts
 
@@ -97,6 +98,47 @@ def _path(path, tree, pg):
     tree[None] = True
 
 
+def _validate_members(item, pg):
+    depth, leaf = type_parts(item["type"])
+    _require(depth or leaf in ("array", "json", "map", "object"), "Member rules require a container")
+    _require(
+        type(item.get("list_literal", False)) is bool
+        and (not item.get("list_literal") or depth or leaf == "array"),
+        "Expected list literal opt-in",
+    )
+    members = item.get("members", [])
+    _require(isinstance(members, list), "Invalid members")
+    for m in members:
+        _require(
+            isinstance(m, dict) and m.keys() <= {"path", "type", "nullable", "missing", "time_policy"},
+            "Invalid member rule",
+        )
+        _require(
+            type(m.get("nullable", True)) is bool and m.get("missing", "error") in ("omit", "null", "error"),
+            "Invalid member policy",
+        )
+        if "type" in m or "time_policy" in m:
+            projection_type(m, pg)
+    member_tree(members)
+
+
+def edit_fields(draft, indices, changes, parent=None):
+    """Validate the entire projection set before returning a replacement draft."""
+    if not isinstance(changes, dict) or parent is not None and not isinstance(parent, list):
+        raise ValueError("Invalid field edit")
+    if not indices or any(type(i) is not int or not 0 <= i < len(draft.fields) for i in indices):
+        raise ValueError("Select fields")
+    fields = list(draft.fields)
+    for i in set(indices):
+        field = fields[i] | changes
+        if parent is not None:
+            field["path"] = [*parent, field["path"][-1]]
+        fields[i] = field
+    candidate = replace(draft, fields=fields)
+    _projections(candidate, draft.target.backend == "postgresql", [])
+    return candidate
+
+
 def _projections(draft, pg, calls):
     fields, derived = json.loads(canonical([draft.fields, draft.derived]))
     _require(isinstance(fields, list) and isinstance(derived, list)
@@ -127,7 +169,7 @@ def _projections(draft, pg, calls):
             _require(item["molecule"] in ("SMILES", "flat_smiles", "is_flat")
                      and item["source"] in facts, "Invalid molecule rule")
     allowed = {"source", "write", "path", "type", "nullable", "description", "description_mode",
-               "storage", "truncate_places", "time_policy", "missing", "function", "inputs", "molecule"}
+               "storage", "members", "list_literal", "truncate_places", "time_policy", "missing", "function", "inputs", "molecule"}
     for item in fields + derived:
         _require(item.keys() <= allowed, "Unknown projection rule")
         if not item.get("write", True):
@@ -141,13 +183,15 @@ def _projections(draft, pg, calls):
                 _require(item.get("time_policy") == "utc_naive", "Offset timestamp requires utc_naive")
         _require(type(item["nullable"]) is bool, "Expected nullable flag")
         _require(item.get("missing", "error") in ("error", "null", "omit"), "Invalid missing policy")
+        if "members" in item or "list_literal" in item:
+            _validate_members(item, pg)
         places = item.get("truncate_places")
         _require(places is None or item["type"] == "float64" and type(places) is int and 0 <= places <= 8,
                  "Invalid truncate_places")
     return fields, derived
 
 
-def _normalize(draft, python_file=None):
+def normalize(draft, python_file=None, *, namespace=None):
     target = draft.target
     pg = target.backend == "postgresql"
     _require(pg or target.backend == "mongodb" and target.schema is None, "Unsupported target")
@@ -188,7 +232,7 @@ def _normalize(draft, python_file=None):
     policies = dict(check_conflicts=draft.check_conflicts, null_tokens=draft.null_tokens,
                     on_invalid=draft.on_invalid, on_duplicate="skip", compare="all_business_fields",
                     quarantine_write_errors=draft.quarantine_write_errors)
-    frozen = functions.snapshot(draft, calls, python_file)
+    frozen = functions.snapshot(draft, calls, python_file, namespace=namespace)
     rules = dict(format_version=2, source_binding=draft.inspection.binding, id_rule=rule,
                  fields=fields, derived=derived, indexes=draft.indexes, policies=policies, functions=frozen)
     return json.loads(canonical(rules))
@@ -196,7 +240,7 @@ def _normalize(draft, python_file=None):
 
 def validate_draft(draft, *, python_file=None) -> Validation:
     try:
-        rules = _normalize(draft, python_file)
+        rules = normalize(draft, python_file)
     except (ValueError, KeyError, TypeError, OSError) as exc:
         return Validation((str(exc),))
     draft.functions = (rules["functions"] or {}).get("source", "")
@@ -208,7 +252,7 @@ def validate_draft(draft, *, python_file=None) -> Validation:
 
 
 def check_target(draft, adapter, connection, python_file=None):
-    rules = _normalize(draft, python_file)
+    rules = normalize(draft, python_file)
     before = adapter.inspect(draft.target, connection)
     review = review_snapshot(rules, draft.target, before)
     revision = digest(canonical([review.review_id, draft.based_on_plan_id]))

@@ -19,11 +19,13 @@ def bind_source(source, calls):
     return namespace
 
 
-def snapshot(draft, calls, python_file):
+def snapshot(draft, calls, python_file, *, namespace=None):
     if not calls:
         return None
     text = Path(python_file).read_bytes().decode("utf-8") if python_file is not None else draft.functions
-    bind_source(text, calls)
+    bound = bind_source(text, calls)
+    if namespace is not None:
+        namespace.update(bound)
     return {"source": text, "sha256": digest(text)}
 
 

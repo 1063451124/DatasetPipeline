@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass, replace
 from typing import Protocol
 
+from ..temporal import validate_time
 from ..models import Connection, Target, TargetReview, canonical, digest
 
 
@@ -77,22 +78,13 @@ def _physical(kind, pg, storage="preserve", time_policy=None):
             raise ValueError("item_json_text requires an array of containers")
     elif storage != "preserve":
         raise ValueError("Invalid storage")
-    if time_policy is not None:
-        expected = "utc_naive" if pg and leaf == "timestamp" else None
-        if not pg and leaf == "date":
-            expected = "utc_midnight"
-        if time_policy != expected:
-            raise ValueError("Invalid time_policy for target and field type")
+    validate_time(leaf, pg, time_policy)
     if not pg:
-        if leaf in {"time", "interval"} or (leaf == "date" and time_policy != "utc_midnight"):
-            raise ValueError("Explicit BSON conversion required")
         if storage == "item_json_text":
             return "array<string>"
         if leaf == "date":
             return "array<" * depth + "datetime" + ">" * depth
         return kind
-    if leaf == "datetime":
-        raise ValueError("Choose timestamp or timestamptz")
     if storage == "item_json_text":
         return "TEXT[]"
     if depth == 1 and leaf in PG_TYPES:
