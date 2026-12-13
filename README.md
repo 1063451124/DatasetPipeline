@@ -1,6 +1,6 @@
 # DatasetPipeline: Schema Probe v3
 
-`schema_probe` profiles CSV and Parquet partitions and produces a v5 JSON report. `dataset_catalog` stores dataset and observation metadata in DuckDB or PostgreSQL. The `probe/` directory contains the historical v2.3.5 reference.
+`schema_probe` profiles CSV and Parquet partitions and produces a v5 JSON report. `dataset_catalog` stores dataset and observation metadata in DuckDB or PostgreSQL. Historical implementations live under [legacy/](legacy/README.md) and are excluded from the application wheel.
 
 ## Install
 

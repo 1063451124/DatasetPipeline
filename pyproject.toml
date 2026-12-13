@@ -22,7 +22,8 @@ molecules = ["rdkit"]
 
 [tool.setuptools.packages.find]
 include = ["schema_probe", "schema_probe.profilers", "dataset_catalog", "ingestion", "ingestion.targets"]
-exclude = ["tests*", "*.tests*", "probe*", "*_legacy*"]
+exclude = ["tests*", "*.tests*", "legacy", "legacy.*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+testpaths = ["tests", "ingestion/tests"]
