@@ -1,10 +1,10 @@
 # DatasetPipeline: Schema Probe v3
 
-`schema_probe` profiles CSV and Parquet partitions and produces a v5 JSON report. `dataset_catalog` stores dataset and observation metadata in DuckDB or PostgreSQL. The `probe/` directory contains the historical v2.3.5 reference.
+`schema_probe` profiles CSV and Parquet partitions and produces a v5 JSON report. `dataset_catalog` stores dataset and observation metadata in DuckDB or PostgreSQL. Historical implementations live under [legacy/](legacy/README.md) and are excluded from the application wheel.
 
 ## Install
 
-Schema Probe 3.1.1 supports Python 3.10 with DuckDB 1.3.2 or newer and below 2.0. The production deployment is pinned to CPython 3.10.22 and DuckDB 1.5.6.
+The combined wheel includes the Ingestion v2 control plane and requires CPython 3.10 with DuckDB 1.5.x. The production deployment is pinned to CPython 3.10.22 and DuckDB 1.5.6.
 
 Install from this directory using the intended Python interpreter:
 
@@ -36,6 +36,8 @@ python -m schema_probe import-xlsx ./results/run-id/probe_report.json ./review.x
 `scan` accepts individual files, a directory, or a quoted glob. Repeat `--id-input` for multiple groups; each group is CSV or a JSON array. `--force-rescan` bypasses observation reuse.
 
 ## Notebook
+
+Install the Notebook extra with `python -m pip install ".[notebook]"` to include ipywidgets.
 
 ```python
 from schema_probe.notebook import notebook_ui

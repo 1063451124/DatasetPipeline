@@ -1,65 +1,230 @@
+"""Short control transactions. Catalog owns all source and observation SQL."""
 import json
+import sys
+import time
+from dataclasses import replace
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Protocol, cast
+from uuid import uuid4
 
-from .models import JsonValue, Plan, _json_value
+from .models import Page, Plan, RunSummary, Status, canonical, digest
+
+DDL = """
+CREATE TABLE IF NOT EXISTS metadata.ingestion_plans (
+ plan_id VARCHAR PRIMARY KEY,
+ observation_id VARCHAR NOT NULL REFERENCES metadata.probe_observations(observation_id),
+ based_on_plan_id VARCHAR, approval_request_id VARCHAR NOT NULL UNIQUE,
+ plan_version INTEGER NOT NULL, plan_json {J} NOT NULL, plan_digest VARCHAR NOT NULL,
+ reviewer VARCHAR NOT NULL, created_at TIMESTAMPTZ NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_ingestion_plan_obs ON metadata.ingestion_plans(observation_id, created_at);
+CREATE TABLE IF NOT EXISTS metadata.ingestion_runs (
+ run_id VARCHAR PRIMARY KEY, plan_id VARCHAR NOT NULL REFERENCES metadata.ingestion_plans(plan_id),
+ parent_run_id VARCHAR, create_request_id VARCHAR NOT NULL UNIQUE,
+ status VARCHAR NOT NULL CHECK(status IN
+ ('prepared','running','retry_wait','paused','needs_review','failed','completed')),
+ reason_code VARCHAR, revision BIGINT NOT NULL DEFAULT 0, owner_id VARCHAR,
+ pause_requested BOOLEAN NOT NULL DEFAULT FALSE,
+ options_json {J} NOT NULL, cursor_and_schema_json {J} NOT NULL, pending_json {J},
+ stats_and_error_json {J} NOT NULL, created_at TIMESTAMPTZ NOT NULL,
+ updated_at TIMESTAMPTZ NOT NULL, finished_at TIMESTAMPTZ);
+CREATE INDEX IF NOT EXISTS idx_ingestion_run_plan ON metadata.ingestion_runs(plan_id, created_at);
+"""
+PLAN = """plan_id, observation_id, based_on_plan_id, approval_request_id, plan_version,
+          plan_json, plan_digest, reviewer"""
+RUN = """r.run_id,r.plan_id,r.revision,r.status,r.reason_code,r.options_json,
+         r.cursor_and_schema_json,r.pending_json,r.stats_and_error_json,r.owner_id,r.pause_requested"""
+TAG = "__ingestion_jsonb_v1__"
 
 
-class MetadataStore(Protocol):
-    def save_plan(self, plan: Plan, /) -> None: ...
+def _encode(value, pg):
+    raw = canonical(value)
+    if pg and ("\\u0000" in raw or TAG in raw):
+        return canonical({TAG: raw})
+    return raw
 
 
-class DuckDBMetadataStore:
-    def __init__(self, db_path: Path) -> None:
+def _decode(value, pg):
+    if not pg:
+        return json.loads(value)
+    if isinstance(value, dict) and set(value) == {TAG}:
+        return json.loads(value[TAG])
+    return value
+
+
+def _plan(row, pg):
+    if not row:
+        raise KeyError("Unknown plan")
+    payload = _decode(row[5], pg)
+    plan = Plan(*row[:5], canonical(payload), *row[6:])
+    if (plan.plan_digest != digest(plan.plan_json) or payload["format_version"] != plan.plan_version
+            or plan.plan_version != 2 or payload["source_binding"]["observation_id"] != plan.observation_id):
+        raise ValueError("Invalid stored plan")
+    return plan
+
+
+class MetadataStore:
+    def __init__(self, control):
         import duckdb
+        from dataset_catalog import open_catalog
 
-        self._db_path = db_path.resolve()
-        with duckdb.connect(str(self._db_path)) as connection:
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS ingestion_plans (
-                    plan_id VARCHAR PRIMARY KEY,
-                    dataset_id VARCHAR NOT NULL,
-                    probe_report_path VARCHAR NOT NULL,
-                    target_config_json JSON NOT NULL,
-                    rules_json JSON NOT NULL,
-                    reviewer VARCHAR NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL
-                )
-            """)
+        if (sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 10)
+                or duckdb.__version__.split(".")[:2] != ["1", "5"]):
+            raise RuntimeError("Requires CPython 3.10 and DuckDB 1.5.x")
+        self.pg = control.mode == "postgres"
+        self.control = control
+        if not self.pg:
+            Path(control.value).parent.mkdir(parents=True, exist_ok=True)
+        if self.pg and not control.value.startswith(("postgres://", "postgresql://")):
+            from dataset_catalog.postgres_store import PostgresCatalog
+            self.catalog = PostgresCatalog(control.value)
+        else:
+            self.catalog = open_catalog(control.value)
+        self.catalog_call("ensure_schema")
+        with self._session(write=True) as query:
+            if self.pg:
+                query("SELECT pg_advisory_xact_lock(718293645102938476)")
+            for sql in DDL.format(J="JSONB" if self.pg else "JSON").split(";"):
+                if sql.strip():
+                    query(sql)
+            query(f"SELECT {PLAN},created_at FROM metadata.ingestion_plans LIMIT 0")
+            query(f"""SELECT {RUN},parent_run_id,create_request_id,created_at,updated_at,finished_at
+                      FROM metadata.ingestion_runs r LIMIT 0""")
 
-    def save_plan(self, plan: Plan, /) -> None:
-        import duckdb
+    def _lock(self):
+        from filelock import FileLock
+        return nullcontext() if self.pg else FileLock(self.control.value + ".probe.lock", timeout=30)
 
-        rules = cast(dict[str, JsonValue], _json_value(plan.rules))
-        rules["partitions"] = _json_value(plan.partitions)
-        rules["python_source"] = _json_value(plan.python_source)
-        payload = (
-            plan.dataset_id,
-            str(plan.probe_report_path),
-            json.dumps(_json_value(plan.target), ensure_ascii=False, sort_keys=True, allow_nan=False),
-            json.dumps(rules, ensure_ascii=False, sort_keys=True, allow_nan=False),
-            plan.reviewer,
-            plan.created_at,
-        )
-        with duckdb.connect(str(self._db_path)) as connection:
-            conflict = None
+    def catalog_call(self, method, *args):
+        try:
+            with self._lock():
+                return getattr(self.catalog, method)(*args)
+        except Exception as exc:
+            if not self.pg:
+                raise
+            raise RuntimeError(f"Catalog {method} failed ({type(exc).__name__})") from None
+
+    @contextmanager
+    def _session(self, write=False):
+        if self.pg:
+            import psycopg
             try:
-                inserted = connection.execute("""
-                    INSERT INTO ingestion_plans VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (plan_id) DO NOTHING
-                    RETURNING plan_id
-                """, (plan.plan_id, *payload)).fetchone()
-                if inserted is not None:
-                    return
-            except (duckdb.ConstraintException, duckdb.TransactionException) as error:
-                # A concurrent insert can report a conflict at commit despite DO NOTHING.
-                conflict = error
-            existing = connection.execute("""
-                SELECT dataset_id, probe_report_path, target_config_json, rules_json,
-                       reviewer, created_at
-                FROM ingestion_plans WHERE plan_id = ?
-            """, (plan.plan_id,)).fetchone()
-            if existing is None and conflict is not None:
-                raise conflict
-            if existing != payload:
-                raise ValueError(f"Different content already exists for plan_id {plan.plan_id}") from conflict
+                connection = psycopg.connect(self.control.value)
+            except psycopg.Error as exc:
+                raise RuntimeError(f"Control connection failed ({type(exc).__name__})") from None
+            with connection as con:
+                yield lambda sql, args=(): con.execute(sql.replace("?", "%s"), args)
+            return
+        import duckdb
+        path = self.control.value.replace("'", "''")
+        mode = "" if write else " (READ_ONLY)"
+        with self._lock(), duckdb.connect(":memory:") as con:
+            for attempt in range(10):
+                try:
+                    con.execute(f"ATTACH '{path}' AS catalog_db{mode}")
+                    break
+                except duckdb.IOException as exc:
+                    if "lock" not in str(exc).lower() or attempt == 9:
+                        raise
+                    time.sleep(.1 * (attempt + 1))
+            con.execute("USE catalog_db")
+            con.execute("BEGIN")
+            yield con.execute
+            con.execute("COMMIT")
+
+    def get_plan(self, plan_id):
+        with self._session() as q:
+            row = q(f"SELECT {PLAN} FROM metadata.ingestion_plans WHERE plan_id=?", [plan_id]).fetchone()
+        return _plan(row, self.pg)
+
+    def save_plan(self, plan):
+        payload = plan.payload
+        if plan.based_on_plan_id:
+            parent = self.get_plan(plan.based_on_plan_id).payload
+            if (parent["source_binding"]["source_id"] != payload["source_binding"]["source_id"]
+                    or parent["target_identity"] != payload["target_identity"]):
+                raise ValueError("Incompatible parent plan")
+        args = (plan.plan_id, plan.observation_id, plan.based_on_plan_id, plan.approval_request_id,
+                plan.plan_version, _encode(payload, self.pg), plan.plan_digest, plan.reviewer)
+        with self._session(write=True) as q:
+            q(f"""INSERT INTO metadata.ingestion_plans ({PLAN},created_at)
+                  VALUES (?,?,?,?,?,?,?,?,now()) ON CONFLICT DO NOTHING""", args)
+            rows = q(f"""SELECT {PLAN} FROM metadata.ingestion_plans
+                         WHERE approval_request_id=? OR plan_id=?""", [args[3], args[0]]).fetchall()
+            if len(rows) != 1:
+                raise ValueError("Plan identity conflict")
+            saved = _plan(rows[0], self.pg)
+            if saved != replace(plan, plan_id=saved.plan_id):
+                raise ValueError("Approval request conflict")
+        return saved
+
+    def create_run(self, plan_id, *, request_id, options=None):
+        parts = self.get_plan(plan_id).payload["source_binding"]["partitions"]
+        options = {} if options is None else dict(options)
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ValueError("Missing create request ID")
+        if options.keys() - {"package_rows", "max_bytes", "workers", "max_rejected"}:
+            raise ValueError("Unknown run option")
+        for name, value in options.items():
+            if type(value) is not int or value < (0 if name == "max_rejected" else 1):
+                raise ValueError("Invalid run option")
+        options.update(expected=sum(p["expected_rows"] for p in parts), format_version=2)
+        cursor = {"partition_id": parts[0]["partition_id"], "record_index": 1}
+        with self._session(write=True) as q:
+            q("""INSERT INTO metadata.ingestion_runs (run_id,plan_id,create_request_id,status,reason_code,
+                 options_json,cursor_and_schema_json,stats_and_error_json,created_at,updated_at)
+                 VALUES (?,?,?,'prepared','NEW',?,?,?,now(),now()) ON CONFLICT DO NOTHING""",
+              (uuid4().hex, plan_id, request_id, _encode(options, self.pg), _encode(cursor, self.pg), '{}'))
+            row = q(f"SELECT {RUN} FROM metadata.ingestion_runs r WHERE create_request_id=?",
+                    [request_id]).fetchone()
+            if not row or row[1] != plan_id or _decode(row[5], self.pg) != options:
+                raise ValueError("Run request conflict")
+        return self._summary(row)
+
+    def _summary(self, row):
+        options, stats = (_decode(row[i], self.pg) for i in (5, 8))
+        counts = [stats.get(k, 0) for k in ("read", "inserted", "skipped", "rejected")]
+        return RunSummary(*row[:3], Status(row[3]), row[4], stats.get("phase", "prepared"),
+                          *counts, options["expected"] - counts[0], stats.get("outstanding", counts[3]),
+                          stats.get("unchecked_skipped", 0), options.get("max_rejected"), stats.get("retry_at"))
+
+    def get_run(self, run_id):
+        with self._session() as q:
+            row = q(f"SELECT {RUN} FROM metadata.ingestion_runs r WHERE run_id=?", [run_id]).fetchone()
+        if not row:
+            raise KeyError("Unknown run")
+        return self._summary(row)
+
+    def list_runs(self, *, source_id=None, status=None, offset=0, limit=100):
+        if offset < 0 or limit < 1:
+            raise ValueError("Invalid page")
+        sql = """FROM metadata.ingestion_runs r JOIN metadata.ingestion_plans p USING(plan_id)
+                 JOIN metadata.probe_observations o USING(observation_id) WHERE TRUE"""
+        args = []
+        for column, value in (("o.source_id", source_id), ("r.status", status)):
+            if value is not None:
+                sql += f" AND {column}=?"
+                args.append(value.value if isinstance(value, Status) else value)
+        with self._session() as q:
+            count = q("SELECT count(*) " + sql, args).fetchone()[0]
+            rows = q(f"SELECT {RUN} {sql} ORDER BY r.created_at DESC,r.run_id LIMIT ? OFFSET ?",
+                     [*args, limit, offset]).fetchall()
+        return Page(tuple(self._summary(row) for row in rows), count)
+
+    def update_run(self, run_id, revision, expected_owner, **changes):
+        allowed = {"status", "reason_code", "owner_id", "pause_requested", "cursor_and_schema_json",
+                   "pending_json", "stats_and_error_json", "finished_at"}
+        if "status" in changes:
+            changes["status"] = Status(changes["status"]).value
+        if not changes or changes.keys() - allowed:
+            raise ValueError("Invalid run patch")
+        sets = ", ".join(f"{k}=?" for k in changes)
+        args = [_encode(v, self.pg) if k.endswith("_json") and v is not None else v
+                for k, v in changes.items()]
+        with self._session(write=True) as q:
+            row = q(f"""UPDATE metadata.ingestion_runs SET {sets}, revision=revision+1, updated_at=now()
+                        WHERE run_id=? AND revision=? AND owner_id IS NOT DISTINCT FROM ?
+                          AND status <> 'completed'
+                        RETURNING revision""", [*args, run_id, revision, expected_owner]).fetchone()
+        if not row:
+            raise ValueError("Stale revision or owner")
+        return row[0]

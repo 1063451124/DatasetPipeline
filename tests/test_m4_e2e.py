@@ -74,7 +74,8 @@ def test_concurrent_registration(options):
 
 
 def _old_probe(paths, output):
-    source = Path(os.environ.get("SCHEMA_PROBE_V2_PATH", Path(__file__).resolve().parents[1] / "probe")).resolve()
+    default = Path(__file__).resolve().parents[1] / "legacy" / "probe" / "2.3.5"
+    source = Path(os.environ.get("SCHEMA_PROBE_V2_PATH", default)).resolve()
     if not (source / "schema_probe" / "scan.py").is_file():
         pytest.fail(f"v2.3.5 checkout required at {source}")
     script = """

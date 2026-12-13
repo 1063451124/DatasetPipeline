@@ -1,151 +1,181 @@
-from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass
-from datetime import datetime
+"""Values only. Mutable forms never double as approved records."""
+import json
+from dataclasses import dataclass, field
+from enum import Enum
+from hashlib import sha256
 from pathlib import Path
-from types import MappingProxyType
-from typing import Literal, TypeAlias
-
-JsonValue: TypeAlias = (
-    str | int | float | bool | None
-    | list["JsonValue"] | tuple["JsonValue", ...] | Mapping[str, "JsonValue"]
-)
-ScalarType: TypeAlias = Literal[
-    "string", "boolean", "int8", "int16", "int32", "int64",
-    "uint8", "uint16", "float64",
-]
-FieldType: TypeAlias = Literal[
-    ScalarType,
-    "array<string>", "array<boolean>", "array<int8>", "array<int16>",
-    "array<int32>", "array<int64>", "array<uint8>", "array<uint16>",
-    "array<float64>", "array<object>",
-]
-Backend: TypeAlias = Literal["mongodb", "duckdb", "postgresql"]
-KeyMode: TypeAlias = Literal["source", "smiles", "generated", "python"]
+from typing import NamedTuple
 
 
-def _freeze_json(value: JsonValue) -> JsonValue:
-    if isinstance(value, Mapping):
-        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json(item) for item in value)
-    return value
+def canonical(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _json_value(value: object) -> JsonValue:
-    if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: _json_value(getattr(value, field.name)) for field in fields(value)}
-    if isinstance(value, Mapping):
-        return {key: _json_value(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list)):
-        return [_json_value(item) for item in value]
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    raise TypeError(f"Cannot serialize {type(value).__name__} to plan JSON")
+def digest(text: str) -> str:
+    return sha256(text.encode()).hexdigest()
+
+
+class Status(str, Enum):
+    PREPARED = "prepared"
+    RUNNING = "running"
+    RETRY_WAIT = "retry_wait"
+    PAUSED = "paused"
+    NEEDS_REVIEW = "needs_review"
+    FAILED = "failed"
+    COMPLETED = "completed"
 
 
 @dataclass(frozen=True)
-class SourcePartition:
-    partition_id: str
-    path: Path
-    size_bytes: int
-    mtime_ns: int
-    content_identity: str | None
-    parser: Mapping[str, JsonValue]
-    expected_rows: int
+class Connection:
+    mode: str
+    value: str = field(repr=False)
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "parser", _freeze_json(self.parser))
+    @classmethod
+    def direct(cls, uri_or_dsn):
+        return cls("direct", uri_or_dsn)
 
-
-@dataclass(frozen=True)
-class ProbeInspection:
-    report_path: Path
-    dataset_id: str
-    columns: tuple[str, ...]
-    fields: Mapping[str, Mapping[str, JsonValue]]
-    partitions: tuple[SourcePartition, ...]
+    @classmethod
+    def alias(cls, name):
+        return cls("alias", name)
 
 
 @dataclass(frozen=True)
-class TargetConfig:
-    backend: Backend
-    database: str | None = None
+class Control:
+    mode: str
+    value: str = field(repr=False)
+
+    @classmethod
+    def local(cls, path):
+        return cls("local", str(Path(path).expanduser().resolve()))
+
+    @classmethod
+    def postgres(cls, dsn):
+        if not dsn.strip():
+            raise ValueError("Empty PostgreSQL DSN")
+        return cls("postgres", dsn)
+
+    @classmethod
+    def alias(cls, name):
+        return cls("alias", name)
+
+
+@dataclass(frozen=True)
+class Target:
+    backend: str
+    database: str
+    name: str
     schema: str | None = None
-    table: str | None = None
-    collection: str | None = None
+
+    @classmethod
+    def mongo(cls, database, collection):
+        return cls("mongodb", database, collection)
+
+    @classmethod
+    def postgres(cls, database, schema, table):
+        return cls("postgresql", database, table, schema)
+
+
+class SourcePos(NamedTuple):
+    partition_id: str
+    record_index: int
 
 
 @dataclass(frozen=True)
-class PythonCall:
-    function: str
-    inputs: tuple[str, ...]
+class Inspection:
+    observation_id: str
+    source_id: str | None
+    columns: tuple[str, ...]
+    binding_json: str
+    fields_json: str
+    registered: bool
+
+    @property
+    def binding(self):
+        return json.loads(self.binding_json)
+
+    @property
+    def fields(self):
+        return json.loads(self.fields_json)
 
 
-@dataclass(frozen=True)
-class PrimaryKeyRule:
-    mode: KeyMode
-    source: str | None = None
-    call: PythonCall | None = None
-
-
-@dataclass(frozen=True)
-class FieldMapping:
-    source: str
-    write: bool
-    path: tuple[str, ...]
-    nullable: bool
-    type: FieldType | None = None
-    truncate_places: int | None = None
-
-
-@dataclass(frozen=True)
-class MoleculeField:
-    builtin: Literal["SMILES", "flat_smiles", "is_flat"]
-    source: str
-    path: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class PythonField:
-    call: PythonCall
-    path: tuple[str, ...]
-    type: FieldType
-    nullable: bool
-    truncate_places: int | None = None
-
-
-@dataclass(frozen=True)
-class PlanRules:
-    primary_key: PrimaryKeyRule
-    fields: tuple[FieldMapping, ...]
-    derived_fields: tuple[MoleculeField | PythonField, ...]
-    check_conflicts: bool
-
-
-@dataclass(frozen=True)
+@dataclass
 class PlanDraft:
-    target: TargetConfig
-    rules: PlanRules
+    inspection: Inspection
+    target: Target
+    fields: list[dict]
+    based_on_plan_id: str | None = None
+    id_rule: dict = field(default_factory=dict)
+    derived: list[dict] = field(default_factory=list)
+    indexes: list[dict] = field(default_factory=list)
+    check_conflicts: bool = True
+    null_tokens: tuple[str, ...] = ()
+    on_invalid: str = "quarantine"
+    quarantine_write_errors: bool = True
+    functions: str = ""
 
 
 @dataclass(frozen=True)
-class PythonSource:
-    filename: str
-    source: str
+class Validation:
+    errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def valid(self):
+        return not self.errors
+
+
+@dataclass(frozen=True)
+class TargetReview:
+    review_id: str
+    identity_json: str
+    changes_json: str
+    blockers: tuple[str, ...]
+    ddl: tuple[str, ...]
+
+    @property
+    def target_identity(self):
+        return json.loads(self.identity_json)
+
+    @property
+    def changes(self):
+        return json.loads(self.changes_json)
 
 
 @dataclass(frozen=True)
 class Plan:
     plan_id: str
-    dataset_id: str
-    probe_report_path: Path
-    target: TargetConfig
-    rules: PlanRules
-    partitions: tuple[SourcePartition, ...]
-    python_source: PythonSource | None
+    observation_id: str
+    based_on_plan_id: str | None
+    approval_request_id: str
+    plan_version: int
+    plan_json: str
+    plan_digest: str
     reviewer: str
-    created_at: datetime
+
+    @property
+    def payload(self):
+        return json.loads(self.plan_json)
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    run_id: str
+    plan_id: str
+    revision: int
+    status: Status
+    reason_code: str | None
+    phase: str
+    read: int
+    inserted: int
+    skipped: int
+    rejected: int
+    unsettled: int
+    outstanding: int
+    unchecked_skipped: int
+    budget: int | None
+    retry_at: str | None
+
+
+class Page(NamedTuple):
+    items: tuple[RunSummary, ...]
+    total: int

@@ -1,101 +1,22 @@
-一、 核心业务流程（我们要实现什么）
-整个系统完成一件事：读取上游 Schema Probe v5 全量探查报告与人工确认规则，对原始 CSV/Parquet 数据执行衍生计算与异常隔离后，通过 dlt 可靠写入目标库，并在中心元数据库中记录全链路状态与隔离明细。
+# Ingestion v2 · 2026-12-13 冻结稿 1.2
 
-阶段 1：报告解析与方案冻结（review.py + functions.py）
+本规范取代 Phase 1。实施依据为项目负责人和 Neon 批准的 Developer Guide 1.2、PR0 Freeze 1.2 G03 和 acceptance_1.2.csv 的 40 个唯一编号。T1、T4、T5、T6 修订采纳，T2、T3、T7 原文采纳。业务对拍保留原始输入和结果语义，历史程序仅在包外运行。
 
-输入：probe_report.json（必须为 report_schema_version == 5 且 scan.mode == "full"）、人工编辑的规则草案 PlanDraft、审核人、可选本地 .py 文件、可选分区路径覆盖 overrides。
+## G01 冲突替换表
 
-规则内容：
+| 原条款 | 1.2 替代项 | 影响文件及批次 |
+|---|---|---|
+| 阶段 1 直接 confirm_plan，先导出，旧规则兼容 | Full v5 按观测和内容核对，说明三态，显式分片绑定。check_target 只读，一次 approve_plan 冻结规则、函数及动作，按请求幂等。先存库再原子导出。存量适配在外部完成 | probe_adapter、models、review、functions、service · PR1 |
+| 三种业务目标，dlt 推断建表 | 仅 MongoDB、PostgreSQL。DuckDB 只服务探查和控制面。审批仅允许新建、加可空列、PG 同符号整数拓宽及普通索引。缺系统列、未知或破坏性动作整份阻断。启动复核并自动应用。外部集合按 T6 先限 1000 条再投影检查 | targets/common · PR1，mongo、postgres · PR3a、3b |
+| 单一字段投影、自动 UUID、保留 plan_id | 路径按段，可多投影，仅顶层 _id 与 run_id 保留。业务 plan_id 可写。source、smiles、generated-v1 按运行及位置 UUID5、python 四主键。preserve 或 item_json_text 两种嵌套存法 | models、review · PR1，transform、nested · PR2 |
+| 阶段 2 仅新增衍生校验、按偏移读 | 所有写入值按批准规则校验。连续裁列、包不跨片，CSV 逻辑记录和文本 cookie、Parquet 行组及批切片。位置从 1 起。Mongo UTC 毫秒和 PG 五时间类型按 T3，时刻向下取整、时长向零 | readers、transform、temporal · PR2 |
+| 阶段 3 全包反查，dlt 状态，技术双列和旧写入归属 | PyMongo 有序直写，首个确认重复后仅处理后缀。PG 会话 TEMP TABLE、COPY、集合投影和有条件回查按 T1。无全包预去重、逐行 SQL 或二分隔离。回查等值 skipped，仅真实结果仍未知才 needs_review | targets、pipeline · PR3a、3b |
+| 运行期默认关闭冲突检查，比较部分字段 | Plan 默认 check_conflicts=True。全部批准业务值比较，同键异值 rejected/conflict 并进入 outstanding。关闭时跳过单列未核对，复核查实异值仍待处理。等值排除，按位置核减，写入结果只计一次 | review · PR1，pipeline、rejects · PR3a 至 PR4 |
+| 阶段 4 独立三表，库内拒收 | 统一 metadata 四表，Catalog 先建来源和观测，追加不可变计划及七状态运行。运行仅 options_json、cursor_and_schema_json、pending_json、stats_and_error_json 四个结构列。run_id 经计划、观测追溯来源。拒收和跳过共用分片及发布水位，按需生成 rejects.parquet 和 skipped.parquet，定点补写按 T5 | metadata_store · PR1，rejects · PR3a 至 PR4 |
+| 阶段 5 同步 execute_run、回调和旧查询 | IngestionService 为唯一入口。独立任务，单包未决，revision 和 owner_id 条件推进。直接连接或别名，命令行仅运行和请求标识，凭据经 stdin 一次传入，禁止持久化 | service · PR1，_worker、ui_notebook · 后续批次 |
+| 旧依赖链、1000–1500 行、按五阶段交付 | 服务调用评审和控制库，评审调用 Probe 适配、函数与目标协议，底层值对象只用标准库。上游不反向依赖。核心预算 2200–2500，硬上限 2500，单文件 250，按 splitlines 含注释和空行。测试和 ui_notebook.py 单列豁免 | ingestion 全包、pyproject.toml |
 
-目标配置：支持 mongodb / duckdb / postgresql（库/Schema/表或集合名，由 dlt 自动建表，不再要求用户预建）。
+## 实施门禁
 
-主键 _id 策略：支持 4 种模式——source（直接取源列）、smiles（取规范 SMILES 的 SHA256 前 20 位，强制文本型）、generated（自动生成 UUID）、python（调用自定义函数）。
-
-字段映射：逐列指定 write（bool）、目标 path（支持嵌套如 ["properties", "mw"]）、目标 type（标量 string/boolean/int8..int64/uint8..uint16/float64 及 array<...>）、nullable、truncate_places（仅 float64，0–8 位小数截断）。
-
-新增衍生字段：支持内置分子字段（SMILES、flat_smiles、is_flat）和自定义 Python 函数（指定 function 与输入源列名列表 inputs）。
-
-冲突策略开关：check_conflicts: bool（是否开启跨批/跨文件同主键内容冲突检查）。
-
-确认校验：
-
-校验源文件存在且与 Probe 记录一致；
-
-若配置了自定义 Python 函数，在确认阶段即加载源码并校验函数名存在、可调用且参数数量与 inputs 匹配；
-
-冻结生成 Plan，用 os.replace 原子落盘并写入中心元数据库 ingestion_plans。
-
-阶段 2：流式读取与衍生转换（readers.py + transform.py）
-
-流式读取：根据 Probe 报告中的 parser 参数（分隔符、引号、转义、编码）读取 CSV，或用 PyArrow 分批读取 Parquet，支持按 (partition_id, record_index) 断点定位。
-
-转换与异常隔离边界：
-
-Probe 已全量扫过的原始列：信任 Probe 确认类型，做轻量直接映射，不写冗余边缘容错。
-
-仅对 Ingestion 新增环节做逐行 try/except 隔离：即 RDKit 分子计算、自定义 Python 函数、主键提取/生成校验。任意一项失败，生成 RejectRecord（含 partition_id、record_index、stage="transform"、field_name、raw_value、reason），不中断任务；其余合法记录继续流转。
-
-并发：当数据量较大且存在 RDKit / Python 计算时，转换阶段使用进程/线程池并发批处理，返回保持原顺序的 (valid_docs, reject_records)。
-
-阶段 3：冲突检查与 dlt 原生写入（conflict.py + pipeline.py）
-
-关闭 DLT 自动推断：根据 Plan 显式构造 dlt 的 columns={...} 契约（含 _id、run_id 及所有写入/衍生列），在 @dlt.resource 上强制设置 schema_contract="freeze"。
-
-跨批/跨文件主键冲突隔离（当 check_conflicts=True 时）：
-
-在数据送入 dlt 之前，按批拿 _id 列表向目标库做一次批量主键反查（WHERE _id IN (...)）：
-
-库中不存在 → 保留，送入 dlt；
-
-库中已存在且比对内容（如规范 SMILES）一致 → 计为 skipped（重复跳过）；
-
-库中已存在且内容不一致 → 保留库中首次写入的记录，将当前后来者记为 RejectRecord(stage="conflict") 写入中心元数据库并从本批剔除。
-
-DLT 装载与断点续传：
-
-按固定包大小（如 20,000～50,000 行/包）分包，通过 dlt.pipeline + 原生 dlt destination（postgres / duckdb / mongodb）单流顺序提交（append 模式）。
-
-利用 dlt.current.resource_state() 原生持久化分区与行偏移游标，实现中断后精确续跑。
-
-业务记录直接携带 run_id / plan_id 字段，不做任何事后全表回填。
-
-进度与审计：每包提交后更新中心元数据库的 ingestion_runs 统计计数（read / inserted / skipped / rejected）和 ingestion_rejects，并通过回调通知调用方。
-
-阶段 4：独立中心元数据库（metadata_store.py）
-
-首版默认使用单个持久化 DuckDB 文件（通过 MetadataStore 抽象接口隔离，后续可无缝切换至 PostgreSQL），不随业务目标库分散存放。
-
-维护 3 张表：
-
-ingestion_plans（plan_id, dataset_id, probe_report_path, target_config_json, rules_json, reviewer, created_at）
-
-ingestion_runs（run_id, plan_id, status, cursor_json, stats_json, error_message, started_at, updated_at）
-
-ingestion_rejects（reject_id, run_id, partition_id, record_index, document_id, stage, field_name, raw_value, reason, status, created_at）
-
-阶段 5：统一服务层与薄 UI（service.py + ui_notebook.py）
-
-IngestionService（面向 Notebook 和未来 FastAPI 后端的唯一入口，禁止出现 print、sys.stderr 和 ipywidgets）：
-
-inspect_probe(report_path) -> ProbeInspection
-
-confirm_plan(report_path, draft, reviewer, python_file=None, overrides=None) -> Plan
-
-create_run(plan_id, target_connection, check_conflicts=False) -> RunSummary
-
-preview(run_id, limit=3) -> PreviewResult（只跑读取+转换，返回样例与错误，不写库）
-
-execute_run(run_id, max_records=None, on_progress=None) -> RunSummary（执行或断点续跑）
-
-get_run(run_id) / list_runs(dataset_id=None) / list_rejects(run_id, offset=0, limit=100)
-
-ui_notebook.py：纯 ipywidgets 界面，只负责渲染表单和按钮并调用 IngestionService。
-
-二、 硬性工程禁令（执行时必须遵守）
-禁止将 dlt 当成二进制运输壳：禁止 @dlt.destination 自定义回调、禁止 BSON.encode 进 Parquet、禁止 _DLT_ENV_LOCK 改写 os.environ。
-
-禁止保留/重写旧轮子：禁止 tuning.py、batches/*.json、*.bin 二进制账本、write_isolated 二分拆批、批内去重、link_source 事后回填、多代 prepare-repair/reconcile 树、手写 CSV 逐字符转义状态机。
-
-禁止循环依赖与文件操作隐患：严格保持单向依赖 models -> metadata_store / functions -> review / readers / transform -> conflict -> pipeline -> service -> ui_notebook；禁止使用 os.link 写文件；暂不实现 CLI（删除 __main__.py）。
-
-规模控制：单个 .py 文件不超过 250 行（ui_notebook.py 除外）；核心引擎（不含 UI 和测试）总行数控制在 1,000～1,500 行以内。
+CPython 3.10、DuckDB 1.5.x。仅补丁差异不阻断。无历史兼容入口、迁移工具、自适应调参、批包账本、手写 CSV 状态机或事后回填。
+PR1 P01–P06 只交付控制面、计划与受控目标快照，禁止真实业务 DDL。PR2 F01–F12 读和预览。PR3a MongoDB 和 PR3b PostgreSQL 分别实库验收并独立合入，共用 I01–I05。PR4 E01–E05 回收进程、隔离补写及离线交付。各批须评审放行。
