@@ -29,6 +29,7 @@
 - E03　模拟写片未结算、控制提交超时、两类结果发布之间中断、空间不足、多次暂停恢复。核对发布水位、文件行数和全体位置唯一性。
 - E04　当前 reconcile 支持复核所选跳过位置，传非空 applied 仍抛 NotImplementedError，create_repair_run 尚未交付。按原键和位置补写，保持父统计不变，已修复只核减一次。对拍旧版位置，区分未核对、已查实异值和真正未处理进度。
 - E05　从干净环境、实际内核和独立 worker 运行离线制品。验证主次兼容、补丁差异、精确锁和摘要。dispatch 的 worker 环境有白名单，不要依赖 Notebook 临时 sys.path 就认为后台可以导入。
+- PR3a 非阻断遗留　`ingestion/targets/mongo_write.py` 对 MongoDB `121` 校验拒收当前仅记 `"MONGO_121"`，PR4 时顺手透传 `err.get("errInfo")` / `errmsg` 详情至 `rejects.parquet` 的 `reason` 字段（保持脱敏）。
 
 ## 接手命令与复现
 
