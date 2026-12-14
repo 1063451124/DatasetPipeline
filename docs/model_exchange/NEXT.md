@@ -51,7 +51,7 @@ gh pr view 12 --json state,mergedAt,mergeCommit,reviewDecision
 
 - TEST_POSTGRES_DSN 指向专用可丢弃空库，供控制面测试；PR3b 另隔离业务目标，记录连接约定。绝不复用现场库。
 - TEST_MONGODB_URI 和 TEST_MONGODB_OTHER_URI 指向不同的隔离实例。主测试实例启用 enableTestCommands 做故障注入，切勿在生产实例开启。测试会创建和删除临时数据库。
-- INGESTION_REFERENCE_ROOT 默认 [legacy/ingestion](../../legacy/ingestion/)，含 1.3.9 和 1.3.9.post1。INGESTION_REFERENCE_DEPS 指向仅供历史子进程的依赖目录，含 dlt 1.33.0、orjson 和所需旧驱动。不得加入全局 PYTHONPATH。Probe 影子对拍默认 [legacy/probe/2.3.5](../../legacy/probe/2.3.5/)，SCHEMA_PROBE_V2_PATH 仅用于覆盖。
+- INGESTION_REFERENCE_ROOT 默认 [legacy/ingestion](../../legacy/ingestion/)，仅含 1.3.9。I01 继续运行旧版实库对拍。M01 日期测试将新版 MongoDB 实读结果和限量续作计数与 [PR3a 留存的 BSON 基准](../../legacy/README.md#mongodb-date-regression) 比较，无需额外版本。INGESTION_REFERENCE_DEPS 指向仅供历史子进程的依赖目录，含 dlt 1.33.0、orjson 和所需旧驱动。不得加入全局 PYTHONPATH。Probe 影子对拍默认 [legacy/probe/2.3.5](../../legacy/probe/2.3.5/)，SCHEMA_PROBE_V2_PATH 仅用于覆盖。
 - 仅有 Python 环境时可先做 collect-only。收集通过不算实测，未配置依赖或实库产生的 skip 仍为未验。#12 的 244 项为历史基线，详见[原日志](../ingestion_v2/pr3a/pytest.txt)。
 
 ```bash

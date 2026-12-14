@@ -1,16 +1,14 @@
 # Historical references
 
-The root wheel and default test suite use the current packages. Keep these snapshots isolated from the application import path. Run historical commands from the indicated directory in a separate interpreter.
+Only these two code snapshots belong in this directory. The application wheel excludes both. Run each reference in a separate interpreter and keep its dependencies off the application import path.
 
-| Directory | Provenance | Contents |
+| Directory | Source | Purpose |
 |---|---|---|
-| [probe/2.3.5](probe/2.3.5/) | `16e9d9c` | Original Probe project and its Bash installer under `deploy/` |
-| [ingestion/1.3.9](ingestion/1.3.9/) | `710c41db96360546db9d98511075026c43ae894f` | Black-box CLI package and its original project metadata |
-| [ingestion/1.3.9.post1](ingestion/1.3.9.post1/) | Datetime release archive | Black-box CLI package and project metadata for the MongoDB date comparison |
-| [ingestion/phase1](ingestion/phase1/) | `4ecee4daa85eeabc1ace99eda32726d34fd7a71e` | Superseded proposal, implementation and tests |
+| [probe/2.3.5](probe/2.3.5/) | `16e9d9c` | CSV and Parquet shadow comparison in [test_m4_e2e.py](../tests/test_m4_e2e.py) |
+| [ingestion/1.3.9](ingestion/1.3.9/) | `710c41db96360546db9d98511075026c43ae894f` | Live MongoDB comparison in [test_i01_reference](../ingestion/tests/test_integration_targets.py) |
 
-The post1 installer was `install_data_ingestion_v139_datetime_COMPLETE_COPY_PASTE.txt` with SHA-256 `33a6139bca5390aeea4365e367274a77cde77259810a8d2b71271e1172b9a0ff`.
+The defaults use this checkout. To use another copy of the same versions, point `SCHEMA_PROBE_V2_PATH` at the Probe project and `INGESTION_REFERENCE_ROOT` at the directory containing `1.3.9/`. Use `INGESTION_REFERENCE_DEPS` for the isolated legacy dependencies.
 
-The CSV and Parquet comparison in `tests/test_m4_e2e.py` runs Probe 2.3.5 in a subprocess. Set `SCHEMA_PROBE_V2_PATH` only when using another checkout of the same version.
+## MongoDB date regression
 
-To inspect a v5 report, run `python -m data_ingestion inspect /absolute/path/to/probe_report.json --draft-only` from either 1.3.9 directory. To verify the Phase 1 snapshot separately, run `python -m pytest -q -c /dev/null ingestion/tests` from `ingestion/phase1/` on Linux with the repository removed from PYTHONPATH.
+The base 1.3.9 release lacks the later datetime extension. M01 reads actual MongoDB documents and compares them with the [canonical BSON values and pause/resume counts](../ingestion/tests/m01_bson_dates.json) recorded by the [PR3a comparison](../docs/ingestion_v2/pr3a/pytest.txt#L365-L366). The fixture retains all business fields and BSON widths. Only the generated run ID is checked separately. The historical run compared both executables. The current test needs no second Ingestion distribution.
