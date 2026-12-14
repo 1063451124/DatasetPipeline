@@ -1,0 +1,729 @@
+﻿DatasetPipeline    |    Ingestion v2 项目重构设计与开发指引
+1.2 最终架构方案    ·    2026-12-13    ·    项目负责人与 Neon 联合批准    ·    PR0 已冻结
+
+本版完整替代 1.1。2026-12-12 的 1.2 审阅稿已按 G03 最终裁决定向修订，版本号保持 1.2。八项架构决策、T1–T7 及 40 个验收编号均已冻结。Astra 高先核对 PR0 现场基线，再实施 PR1。文中 SQL 和调用片段是实施规格，实库结果由对应批次填报。
+
+使用索引
+  01–02   决策、模块、依赖和实施边界
+  03–04   服务、Probe 交接、四表和运行文件
+  05–06   源读取、转换、嵌套和时间契约
+  07–09   一次审批、目标写入、事务及结果分类
+  10–11   运行状态、故障恢复、补写、Jupyter 和凭据
+  12–13   对拍、交付、证据定位
+  文末    1.2 修订记录与 G03 决策索引
+配套文件    Ingestion_v2_PR0_Freeze_1.2.txt    ·    acceptance_1.2.csv
+
+
+01    最终决策与成功标准
+
+1.1  项目定位
+
+单人长期维护的内部科研数据基础设施。输入为千万至十亿行规模、多分片 CSV 或 Parquet。Jupyter + ipywidgets 提供人工映射、预览、审批、运行和补写。正常路径只为实际工作的列、当前批和有限在途数据付费。源文件不因每个提交包重新打开。逐源位置有明确结果，正常处理不长期保存每条成功行的副本。
+
+完整重构分两个维度验收。
+  工程    ingestion/ 从模型、公开接口到控制库后两表、工作目录、进程及执行引擎全部重写。现有 Phase 1 只供理解意图。移除旧入口兼容层。历史代码只在独立对照工程运行。生产及部署包不得从历史目录导入。
+  业务    1.3.9 为黑盒标尺，另叠加 1.3.9.post1 的 MongoDB datetime。既有用户操作、落库业务值、隔离和统计含义要求可逐项对照。批准差异按第 12 节独立断言。不要把老版实现细节、旧缺陷或临时文件格式变成验收要求。
+
+1.2  八项决策
+
+  1  MongoDB 先交付，PostgreSQL 后交付，同一版本、两次独立实库验收。DuckDB 仅服务于 Probe 和统一控制库。
+  2  文件入库直接由 PyMongo 和 psycopg 3 完成。移除 dlt、psycopg2、通用装载工作层及其运行状态。PostgreSQL 私有会话临时表仅供当前连接复用。
+  3  以目标最终业务值判断重复与冲突。能证实目标内容就继续。只有断连或超时后仍无法判明真实写入状态才进入 needs_review。
+  4  时间是正式类型。MongoDB 用 BSON Date，PostgreSQL 支持 DATE、TIME、TIMESTAMP、TIMESTAMPTZ、INTERVAL。
+  5  人工确认 Plan 时一并批准 DDL。启动后自动执行获批动作。破坏性动作整份阻断。
+  6  主要方式为直接输入 URI/DSN，另支持配置别名。worker 统一由匿名 stdin 管道接收一次性连接信息。
+  7  历史计划、旧库格式及存量业务结构适配全部由外部工具负责。服务只识别当前契约，交付包不带迁移工具。
+  8  统一四表、两种嵌套存法、四种主键、连续 Reader、单包未决、坏行与跳过行分流发布及长任务行为保留。
+
+1.3  版本和成本
+
+  设计参照    main 4ecee4daa85eeabc1ace99eda32726d34fd7a71e
+  功能参照    1.3.9  710c41db96360546db9d98511075026c43ae894f
+  补充参照    1.3.9.post1 的日期能力
+  上游契约    schema_probe 3.1.1，ENGINE_VERSION 3.1.0，报告 v5。dataset_catalog 保持已有七方法与两表语义。
+  包约束      CPython >=3.10,<3.11，duckdb>=1.5,<1.6。发行元数据用 requires-python 和依赖区间，运行时检查解释器实现及主次版本。离线制品以 3.10.22、1.5.6 为已知参考，锁清单固定实际补丁及 wheel 摘要。相同主次的补丁差异可记录，不能单独阻止启动。
+  驱动        控制面与业务 PostgreSQL 共用 psycopg 3。文件、MongoDB、分子与 Notebook 功能分别按需加载 PyArrow、PyMongo、RDKit、ipywidgets。复用上游必要依赖。验收制品离开源码目录，禁止让测试路径掩盖漏包。
+  预算        核心 2,200–2,500 物理行，低于区间无需填满。单生产 Python 文件最多 250 行。ui_notebook.py 和测试文件豁免单文件限制，二者不计引擎总量。明细见 PR0。不要把业务逻辑塞进界面、脚本或上游。
+  明确移除    自适应调参、批次 JSON 账本、二分拆批、客户端全包预去重、写后回填、手写逐字符 CSV 状态机和多代修复命令树。
+
+
+02    架构与依赖
+
+2.1  依赖图    箭头由调用方指向被调用方
+
+~~~mermaid
+flowchart TD
+  UI["Jupyter"] --> S["IngestionService"]
+  S --> V["评审与计划"]
+  S --> L["任务启动"]
+  S --> M["元数据读写"]
+  V --> P["Probe 适配"]
+  V --> X["公共转换"]
+  V --> T["目标接口"]
+  V --> M
+  P --> U["Probe 与 Catalog"]
+  L --> W["独立 worker"]
+  W --> E["按包执行"]
+  E --> R["SourceReader"]
+  E --> X
+  E --> T
+  E --> M
+  E --> F["隔离与定位"]
+  T --> A["PyMongo"]
+  T --> B["psycopg 3"]
+  M --> C["统一控制库"]
+~~~
+
+图示为调用与运行关系。worker 是新解释器入口。启动器不导入 worker 再在内核内执行。接口和不可变数据类置于底层，工厂在组装处选择实现。目标实现依赖公共协议，公共协议不导入具体驱动。UI 和 worker 共用同一组业务函数。
+
+2.2  模块责任    文件名为实施落点，不为每个名词新建抽象类
+
+  models.py            无连接、组件及 Reader 的值对象、枚举、协议、错误位置。
+  probe_adapter.py     Full v5、描述继承、来源身份与分片绑定。上游报告解析只有这一处。
+  review.py            草案归一化、函数签名、差异与审批、原子导出。无旧 confirm_plan 封装。
+  metadata_store.py    通过 Catalog 读前两表，负责后两表 DDL、编解码、短事务与条件更新。
+  readers.py           连续输入、投影裁列、精确位置、恢复及源身份复核。
+  transform.py         主键、标量、分子与受信函数，统一构造业务值。
+  nested.py / temporal.py   嵌套规则和时间值的独立纯函数。无目标连接。
+  targets/common.py    TargetAdapter 协议的共用规则、结构差异、结果校验和比较语义。
+  targets/mongo.py     PyMongo、BSON、顺序批量与候选键读回。
+  targets/postgres.py  目录核验、DDL、会话临时表、COPY 与集合投影。方言编译可按职责单列。
+  pipeline.py          单包编排、受限并行、提交与恢复。无 SQL、无控件。
+  rejects.py           拒收与跳过共用 Parquet 分片和发布逻辑，按位置选择补写。
+  service.py           公开 API、组合依赖、启动和查询。不得 print 或依赖 Jupyter。
+  _worker.py           进程引导、私有管道、运行认领、退出归因。
+  ui_notebook.py       控件、草案编辑、只读展示与轮询。禁止生成 SQL、重判冲突或直接连业务库。
+  __init__.py          仅导出公共入口和类型，不在导入时连接、建表或启动进程。
+
+2.3  三个扩展点
+
+  SourceReader    open(binding, cursor, projection) / read_batch(limit) / close。REST 将来自行负责快照、分页、限流、稳定位置和重新读取。另一条可选路径是独立 dlt 抽取工程先产 Parquet，再走现有流程。当前包不依赖它。
+  TargetAdapter   inspect / diff / apply / write_batch / resolve / read_examples。公共层只处理值、位置和结果，不提供跨库 SQL 事务基类。ClickHouse 将来由独立适配器使用 clickhouse-connect 原生 Arrow 批写，自行声明幂等、可见性与可支持语义。当前不建空适配器。
+  IngestionService   Airflow 将来只按稳定请求标识调 start_run、get_run、request_pause。编排器不持有第二份游标，不重复控制提交。当前无 DAG、REST 服务或独立 Web 前端。
+
+
+03    公开接口与一次审批
+
+3.1  输入对象
+
+  Control.local(path) 指向一份跨数据集共用的 metadata.duckdb。Control.postgres(dsn) 或 Control.alias(name) 选择独立控制面。work_root 是持久工作根。路径均显式解析，不用当前 Notebook 目录推断。
+  Connection.direct(uri_or_dsn) / Connection.alias(name) 二选一。参数为只在内存中使用的连接描述，调试显示只给模式。直接方式不要求先建配置。目标命名空间独立传入。
+  Target.mongo(database, collection) / Target.postgres(database, schema, table) 是不含凭据的逻辑位置。认证库与业务库分开，PG 的 DSN 若明确指定不同数据库则要求纠正。MongoDB authSource 不替代目标库。
+  Inspection、PlanDraft、Plan、RunSummary 不持有可连接对象。PlanDraft 为会话中可编辑对象。Plan 为已批准不可变值。Run 指一次执行。补写另建有父运行的新 Run。
+
+3.2  唯一对外服务    签名均为设计契约，省略 self
+
+  IngestionService(*, control: Control, work_root: Path, profiles_path: Path | None = None)
+
+  inspect_probe(report_path, *, input_binding=None, overrides=None) -> Inspection
+  inspect_observation(observation_id, *, input_binding=None, overrides=None) -> Inspection
+  build_draft(inspection, target, *, based_on_plan_id=None) -> PlanDraft
+  validate_draft(draft, *, python_file=None) -> Validation
+  preview_draft(draft, *, python_file=None, limit=3, positions=None) -> Preview
+  check_target(draft, *, connection: Connection) -> TargetReview
+  approve_plan(draft, *, connection: Connection, review_id, reviewer, request_id,
+               python_file=None, plan_path=None) -> Plan
+  get_plan(plan_id) -> Plan
+  export_plan(plan_id, path) -> Path
+
+  create_run(plan_id, *, request_id, options=None) -> RunSummary
+  preview(run_id, *, limit=3, positions=None) -> Preview
+  start_run(run_id, *, connection: Connection, request_id, expected_revision, max_records=1000) -> RunSummary
+  get_run(run_id) -> RunSummary
+  list_runs(*, source_id=None, status=None, offset=0, limit=100) -> Page
+  request_pause(run_id) -> RunSummary
+  read_examples(run_id, *, connection: Connection, limit=3) -> Preview
+  list_outcomes(run_id, *, kind, partition_id=None, stage=None, offset=0, limit=100) -> Page
+  export_outcomes(run_id, path, *, kind, selection=None) -> Path
+  create_repair_run(parent_run_id, plan_id, *, kind, selection=None, corrections=None,
+                    applied=(), request_id, options=None) -> RunSummary
+  reconcile(run_id, *, connection: Connection, applied=(), verify_skipped=None) -> Reconciliation
+  export_result(run_id, path) -> Path
+
+  运行和审批的 request_id 由调用方按操作生成。ID 不从凭据计算。plan_id 和 run_id 各为新 UUID4 的 32 位小写十六进制串。可由 create_run 或 get_run 得到最新 revision。调用示意
+    r = service.create_run(plan.plan_id, request_id=create_id)
+    service.start_run(r.run_id, connection=conn, request_id=start_id, expected_revision=r.revision)
+  查询、导出与补写支持 rejected、skipped、outstanding。前两者列举已结算的原始结果，outstanding 表示待处理的数据质量问题，可在源位置级选择补写。verify_skipped 为可选的待复核位置选择，省略时不主动重查跳过数据。核对后的选择可以通过 selection 传入补写。详见 10.5。selection 是源位置集合或已确认选择文件。applied 为已核实的补写 run_id。reconcile 只读核对结果，未知包由 start_run 先自动复查。运行中重开只用 get_run。启动后异步返回，不把闭包、驱动连接或 Python 回调传给 worker。
+  RunSummary 至少返回 run_id、plan_id、revision、status、reason_code、phase、计数、未结算量、已知待处理量、未核对跳过数、预算及重试时点。TargetReview 返回 review_id、目标身份、结构差异、阻断项与可读 DDL。审批失败保留当前会话的可编辑内容，不在台账保存草稿。
+  连接直传示意    check_target(draft, connection=Connection.direct(secret))。secret 可来自 Jupyter 常规文本框或调用方内存。选择别名时换为 Connection.alias("research")。审批和启动可采用不同方式，只要核对到同一目标。创建 Run 无需再次输入口令或批准 DDL。
+
+3.3  Probe → Inspection
+
+  ① 接收报告路径或指定 observation_id。接收 run_probe 返回对象时拆出 report_path、input_binding、observation_id 和 source_id 核对。不按数据集名称猜“最近一次”。路径用 schema_probe.read_report。按 ID 通过 Catalog.get_observation 取得 report_json，ProbeReport.from_dict 后执行 validate_report。
+  ② 仅报告 v5、scan.mode=full 可审批。100% Sample 仍是 Sample，限浏览。核对来源 ID、引擎、参数、列顺序、分片和统计。原始探查事实与台账一致，允许 Excel 回填的字段 description 不同。保留继承、手改和明确清空三态。派生新草案仅刷新继承项。无原观测可浏览，批准前需选对控制库或由 Probe 正式登记。
+  ③ 分片按报告 partition_id 及原顺序。人工 overrides 优先，其次本次 input_binding，最后报告路径。搬移复用时原报告可能指向旧目录。输入不能重复、漏片或增加未知片。路径相对报告目录解析，纯 ID 入口无可靠根时须显式绑定。逐片以 parser.format 识别格式，不能依赖可缺省的 scan.source_format。校验表头、方言、编码、原生类型和 expected_rows，总行数等于报告 Full 行数。
+  ④ 对照报告 sha256: 前缀与 Catalog 裸摘要。按顺序对 (sha256, size_bytes) 核对登记身份。可信完整 ID 或唯一路径快照命中且关联同一来源时复用。快照含规范化路径、大小、mtime_ns、首尾摘要。歧义或搬移且无可信身份时流式验全量 SHA-256。低成本快照仅是快速复用依据。核对前后 stat。身份缺失时由 Probe 补齐，禁止按文件名或大小猜测。
+  ⑤ 冻结原路径、实际路径、分片身份、解析参数和已验证快照。执行前及读完分片核对，发现变化在下一次提交前停止。保留已结算前缀，不把源变更伪装成回滚。正常包切换不重哈希，不重复枚举全部完结分片。
+
+3.4  草案与批准
+
+  Plan 的最小载荷为 format_version、source_binding、target_identity、id_rule、fields、derived、indexes、policies、functions、approved_changes。format_version 与 plan_version 列一致。来源含 observation_id、source_id 与有序分片。每项 fields 包含源名、write、输出路径及逻辑类型，按需包含 nullable、缺键策略、存法、精度、时间和物理类型。policies 必须显式冻结 check_conflicts、空值及错误处置。批准动作按结构化数据保存，DDL 文本只用于人工比对，执行时由相同编译器和已批准动作生成并核验。plan_digest 为规范载荷 UTF-8 的 SHA-256。只按不可变 Plan 执行。
+  每个源列一个写入或跳过决定。写入可有多个不同路径投影，跳过列可供主键或函数使用。路径为字符串段数组。["a.b"]、["a","b"]、["a_b"] 三者独立。检测同路径、父子覆盖、衍生碰撞、目标物理标识符截断和大小写冲突。只保留顶层 _id 与 run_id 给系统。plan_id 可作为普通业务字段，不自动添加。
+  Probe 候选和真实证据只给建议。整数范围、前导零、decimal 精度变更、有限嵌套观测标出待确认项。字段描述、路径、可空、截断、存法、函数和索引统一进入草案。预览展示真实分片、逻辑行号、原值、预期文档、物理类型与错误路径。预览不建业务对象、不启动任务、不推进游标。
+  validate_draft 校验函数、规则及路径并将已选源码版本纳入草案修订。草案内只保留源码和非敏感规则，连接由调用方独立提供。自定义函数必须按输入工作，不允许在批准源码中内嵌连接凭据。
+  check_target 只读生成 before、after、ordered_actions、DDL 或集合动作、影响及 blockers。review_id 绑定当前草案修订、目标身份与规范化差异。approve_plan 要求已展示的同一修订和真实输入。服务重新读取结构，若变化则刷新后再由人确认。未通过校验不产生 Plan。无额外持久化草案接口。
+  单击批准同时冻结规则与目标变更。包括来源、派生函数源码和摘要、投影、时间策略、比较语义、拒收策略、目标身份、索引、前后结构和批准动作。使用规范化值生成一份载荷，拒绝非有限 JSON。plan_version 为新格式自身版本，独立于本设计文档和 Probe。相同审批请求同内容返回原计划，异内容报冲突。先落控制库，导出失败凭 plan_id 原样重导，禁止重复审批或覆盖源文件。审批本身不发业务 DDL。
+
+
+04    统一控制面、四表 DDL 与工作目录
+
+4.1  所有权
+
+  一份控制库管理全部数据集。每个新内容、观测、批准计划和运行按身份追加。只有活动运行行按 revision 推进。源、观测和计划保持不可变。业务行通过 run_id → plan_id → observation_id → source_id 追溯到源版本和分片集合。单条成功记录的原文件行坐标不额外写入业务库。失败记录有精确坐标。
+  先调用 Catalog.ensure_schema 创建既有两表。仅后两表和对应索引由 metadata_store 初始化。禁止重复维护两份上游 DDL、改变上游七方法、调用私有 _run 或反向依赖 ingestion。以下给出完整逻辑 DDL，{J} 在 DuckDB 展开为 JSON，在 PostgreSQL 展开为 JSONB。实例初始化时按方言生成，不含任何历史表变更。
+
+CREATE SCHEMA IF NOT EXISTS metadata;
+
+CREATE TABLE IF NOT EXISTS metadata.source_datasets (
+    source_id VARCHAR PRIMARY KEY,
+    content_fingerprint VARCHAR NOT NULL UNIQUE,
+    snapshot_fingerprint VARCHAR,
+    dataset_name VARCHAR NOT NULL,
+    source_format VARCHAR NOT NULL,
+    shard_count INTEGER NOT NULL,
+    partitions_json {J} NOT NULL,
+    origin_uri VARCHAR,
+    created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_source_datasets_snapshot
+    ON metadata.source_datasets (snapshot_fingerprint);
+
+CREATE TABLE IF NOT EXISTS metadata.probe_observations (
+    observation_id VARCHAR PRIMARY KEY,
+    source_id VARCHAR NOT NULL REFERENCES metadata.source_datasets(source_id),
+    mode VARCHAR NOT NULL,
+    params_fingerprint VARCHAR NOT NULL,
+    engine_version VARCHAR NOT NULL,
+    rows_profiled BIGINT NOT NULL,
+    report_path VARCHAR NOT NULL,
+    report_json {J} NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_probe_obs_lookup
+    ON metadata.probe_observations (source_id, params_fingerprint, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS metadata.ingestion_plans (
+    plan_id VARCHAR PRIMARY KEY,
+    observation_id VARCHAR NOT NULL REFERENCES metadata.probe_observations(observation_id),
+    based_on_plan_id VARCHAR,
+    approval_request_id VARCHAR NOT NULL UNIQUE,
+    plan_version INTEGER NOT NULL,
+    plan_json {J} NOT NULL,
+    plan_digest VARCHAR NOT NULL,
+    reviewer VARCHAR NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ingestion_plan_obs
+    ON metadata.ingestion_plans (observation_id, created_at);
+
+CREATE TABLE IF NOT EXISTS metadata.ingestion_runs (
+    run_id VARCHAR PRIMARY KEY,
+    plan_id VARCHAR NOT NULL REFERENCES metadata.ingestion_plans(plan_id),
+    parent_run_id VARCHAR,
+    create_request_id VARCHAR NOT NULL UNIQUE,
+    status VARCHAR NOT NULL CHECK (status IN
+        ('prepared','running','retry_wait','paused','needs_review','failed','completed')),
+    reason_code VARCHAR,
+    revision BIGINT NOT NULL DEFAULT 0,
+    owner_id VARCHAR,
+    pause_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    options_json {J} NOT NULL,
+    cursor_and_schema_json {J} NOT NULL,
+    pending_json {J},
+    stats_and_error_json {J} NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL,
+    finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_ingestion_run_plan
+    ON metadata.ingestion_runs (plan_id, created_at);
+
+  based_on_plan_id 和 parent_run_id 为逻辑关联。插入前核对存在性、来源及目标，后者仅用于补写。避免活动行上的自引用外键影响更新。请求 ID 由调用端为一次意图产生，唯一约束冲突回查内容。对相同 ID 的未知返回先读事实。无需额外请求表或每次心跳的历史表。
+
+4.2  运行表只有四个结构列
+
+  options_json
+    创建后固定。资源与包行数、字节上限、并发上限、运行格式版本、期望行数、补写选择引用和摘要。业务含义在 Plan，运行参数无权改写。只存非敏感目标身份引用，不存 URI。
+  cursor_and_schema_json
+    下一未结算分片与源位置，已核验业务对象身份和结构版本，DDL 已完成步骤，当前启动 request_id、初始结算水位和 end_record，两类结果共用的已结算水位与最近完整发布水位。记录本次启动而非无限请求列表。
+  pending_json
+    SQL NULL 表示无未决。否则恰好一包。含 partition_id、起止位置、相应源游标、位置数、计划与内容校验依据、阶段、有界的已确认前缀或结果片段引用、本包拒收与跳过片段引用。禁止存整包业务值或全部历史键。达到预算在写前切小包。补写以选择序号定义连续范围，并引用原始位置。
+  stats_and_error_json
+    保存累计 read、inserted、skipped、rejected、分片进度、阶段、耗时、重试序号与下次重试点、最近一次已净化错误。只读展示值统一推导。单一事实源，禁止另存重复计数。大批样例和逐行原文不进入运行表。
+
+  reason_code 是状态缘由，phase 是当前步骤，pause_requested 是操作意图。owner_id 是本次执行者随机标识。updated_at 提供最近活动时间。这些列不派生其他状态。时间戳按 UTC 传入。控制面 PostgreSQL 的 JSONB 遇 NUL 或保留键按可逆、版本化信封编码。上游沿用 Catalog 自身编解码。后两表在存储边界独立验证往返。控制面编码不得污染业务值。
+
+4.3  并发与原子性
+
+  DuckDB 统一解析绝对路径，使用与上游一致的 <绝对路径>.probe.lock 保护短访问。内存连接 ATTACH 到 catalog_db，读路径 READ_ONLY，USE catalog_db，结束即关闭。锁冲突有限退避。禁止在持有同一路径锁时再进入另一层同名文件锁。PostgreSQL 初始化后两表使用短事务和固定的事务级 advisory lock，前两表仍由 Catalog 先独立完成。值用驱动参数，标识符按方言引用。
+  单机每个 run 持有 run_dir 独占锁。锁顺序先运行锁、再控制库短锁，UI 只写暂停意图。worker 以 WHERE run_id = ? AND revision = ? AND owner_id = ? 条件更新并递增 revision，用 RETURNING 判断成功。PG 使用 %s。认领时校验可启动状态、当前请求和 revision。更新无返回时重读，合并新的暂停意图，不抹掉用户请求，也不重复提交目标。控制事务不得跨文件长读、目标 I/O、等待或重试。
+
+4.4  运行目录
+
+  固定 run_dir = work_root / "runs" / run_id。控制库位于独立稳定路径。目录只放运行锁、必要的受限内部片段、补写选择和实际交付物。不依赖旧目录、历史台账或隐含 cwd。
+  parts/rejects/             每包有拒收时写一份不可变 Parquet 片段。
+  parts/skipped/             每包有跳过时写一份不可变 Parquet 片段。两类共用写片、校验、按水位合并和原子发布代码。
+  run_dir/rejects.parquet    已结算拒收的唯一对外结果，包含 conflict。
+  run_dir/skipped.parquet    已结算跳过的唯一对外结果，仅含 partition_id、record_index、document_id、reason_code。累计跳过为零时不建文件。
+  两个结果各自按需发布。正常暂停和终态完成前合并，异常停止只发布已结算前缀。未结算量由持久化游标与 expected 计算。outstanding 由未解决的质量问题派生，无专用文件或位置索引。
+  selection.parquet           补写运行的不可变选择与批准修正，普通运行无此文件。
+  用户请求的计划、结果及异常导出    显式导出到指定新路径，独立于运行状态。使用同目录临时文件、关闭及同步、os.replace，重试不覆盖任何源文件、批准脚本、台账和未决证据。
+
+  用户导出计划和结果只读，运行决策以台账为准。计划审批只保存非敏感的目标身份与限定名。选择、核对和更新控制库的操作不反向改变原 Probe 报告。
+  目录不放连接文件、口令、逐包 JSON、持久业务暂存表或完整成功数据。初始化只检查当前 schema。前置结构不符即列出缺失字段或版本并停止，外部适配完重试。
+
+
+05    连续 Reader、转换与嵌套
+
+5.1  统一位置和调度
+
+  SourcePos = (partition_id, record_index)。分片按 Probe 原顺序，数据行在分片内从 1 起，表头不计。数组下标、row_group 和组内偏移从 0 起。黑盒对照以分片与 1 基记录号为准。139 的行位置 row_in_group 为 1 基，映射到 v2 位置时减 1。旧游标的已消费数不可当作行位置。包不跨分片，位置范围 [start, end)。空片校验表头或 footer 后直接过片。预读与已提交进度分开，控制库游标始终指下一条未结算记录。
+  分片只开一次，Reader 生命周期跨包。裁列取所有主键、写入字段、衍生、函数、冲突比较及必要定位列的并集。源列可写到多个目标路径但只读一次。没有输入列的 generated 仍按实际源记录数产行。最后一包确认 EOF 和预期行数，提前结束、多行、源变化或边界丢失报任务错误。
+  默认顺序读取和提交。计算密集的 RDKit、Python 可用有界进程池，按批序回收，背压同时限制行数、估算字节和在途批数。只传投影值、函数和不可变规则，不把驱动连接及凭据发给转换进程。超大单行按明确资源上限诊断，不能无限等待队列。无自动调参器。
+
+5.2  CSV    明确可恢复的文本游标
+
+  UTF-8 / UTF-8-SIG，newline=""，逐片读取各自 delimiter、quote、escape 与列顺序。先用相同方言解析完整表头并比较。文件迭代器的 next(file) 可能禁用 tell()。以下调用形状是契约。
+
+    stream = open(path, "r", encoding=encoding, newline="")
+    lines = iter(stream.readline, "")
+    reader = csv.reader(lines, **dialect)
+    header = next(reader)
+    first_cookie = str(stream.tell())
+
+  限长包装器也只调用 readline() 并逐物理行交给 csv.reader，禁止 for line in stream、next(stream) 或 csv.reader(stream)。csv.reader 负责引号、分隔、跨行和逻辑边界。多行记录只在 next(reader) 成功返回完整记录后取 tell()。用 reader.line_num 的增量加物理行基数更新行区间。单列空行按一个空值，多列纯空行只计物理行，跳过且不增加逻辑号。启用严格 CSV 解析，捕获不完整引用记录。缺列或多列边界明确时走行策略，未闭合引号、解码失败或无法确认后续位置时任务失败。
+
+  首次读取和续读使用相同方言适配器。上例展示通用方言，独立转义方言将相同的 lines 送入下文保护器后再交给 reader，表头和数据保持一致。
+  正常包在完整逻辑记录边界保留起止 cookie、next_record、物理行基数。cookie 是不透明数值，序列化十进制字符串，不作字节加减，也不读 buffer.tell()。预读缓冲不能把下包的起点记成文件流的更远位置。按块设稀疏锚点，需行级定位时保存最近锚点和逻辑记录差值，避免十亿次 tell()。限额、首错和隔离位置都可从相应锚点有限重放。
+  续读复核源身份，在相同编码、换行和方言下重开，seek(int(cookie)) 后重建 lines/reader，不再读表头。锚点内跳过已结算逻辑行，恢复物理行基数。文本 cookie 无跨运行时复用承诺。发现运行时差异或 cookie 无效，采用已验证的可移植边界，必要时仅重放该分片至记录号，不重写已结算数据。版本补丁差异不构成全局启动阻断。
+
+  方言映射    无 quote 用 QUOTE_NONE。双引号自转义采用 doublequote。独立 escape 的方言必须处理未加引号的反斜杠，特别是 \N 与路径。禁止把 escapechar 盲传给标准库后静默吞字符。对该方言采用只保护引号外 escape 的物理行适配器，再交标准库分词。用引号起止及成对转义的区段匹配跨行保留引号上下文，整段替换，不逐字符自行解析字段。保护器也只从 readline 取行，锚点落在逻辑行边界。若某方言无法达到黑盒一致，审批前给出具体方言差异，不允许静默降级。超大字段调整 csv.field_size_limit 仅限受控作用域并恢复。
+
+5.3  Parquet    行组只在必要时定位
+
+  每片一个 ParquetFile。核对 Arrow schema、footer 行数与 Probe 绑定。iter_batches 指定必要的 row_groups、columns、batch_size。保留未消费的 RecordBatch.slice，下包继续同一迭代器。点号列名与结构前缀按实际 schema 校对，保留完整对象时禁止裁掉未观测成员。
+  cursor 保存组号、组内下一行及分片记录号。组尾规范化到下一组偏移零。恢复跳过整组和完整批次，先用 num_rows 判断，部分批先 slice 再转 Python。组内编码仍可能需要解码前缀。禁止在每包执行 to_pylist() 后才丢弃已处理行。时间列先取单位和整数，避免精度丢失。标量尽量列式，MongoDB 仅在构造最终 BSON 时物化。
+  读取验收以等价结果和重复物化计数为准。在 16,384 行单组中按 1、4、16 包连续读，同一行的必要 Python 转换次数不随包数增长。记录读取、解码、转换、排队、写入和结算阶段。无需以固定 CSV/Parquet 吞吐比例放行，旧版现场速度差异尚无唯一归因。
+
+5.4  主键、字段及衍生
+
+  source       保留字符串原文及前导零。明确 integer 时只接受合法有符号 64 位值，拒绝 bool。空主键非法。
+  smiles       由 RDKit 规范化并保留立体信息。取规范 SMILES 的 UTF-8 SHA-256 前 20 个小写十六进制字符。冲突比较必须使用批准的完整业务值，需比较分子时保留完整规范 SMILES，不能只比较短键。若批准以规范分子值判定冲突且未选择可回读的对应字段，确认前提示补选。
+  generated    generated-v1。固定 UUID 命名空间 762999dd-edca-5b3a-89fb-5193009cbd70。name 为 json.dumps([run_id, partition_id, record_index], ensure_ascii=False, separators=(",",":"))，记录号为原始整数，输出 uuid.uuid5(namespace, name).hex。运行及分片 ID 使用冻结字符串。同一位置重试稳定，换 run 得到新键。草案预览为占位符，已有运行预览必须精确一致。
+               向量    ["00000000000000000000000000000001","part-00001",1] → ae34a6f3b4ad5a8a80ea6efb128eac8d
+  python       受信源码、函数名、参数顺序和输入列随 Plan 冻结。用 inspect.signature(...).bind 校验。重开使用批准源码，不依赖旧文件内容。函数按确定性、无外部副作用运行。摘要或结果不可复核时停止，不用自动重试掩盖漂移。
+
+  主键输出统一校验。文本判空和匹配空值标记时去首尾空白，合法文本键保留原值。整数文本仅在 source 显式选择整数键时按带可选正负号的十进制整数解析。python 按批准的键类型直接返回字符串或整数。函数按规则输入顺序接收源值，空值先转 None。
+  CSV 默认顶层空值为 "" 和 "\N"，Parquet 默认只认原生 NULL。依据批准的空值列表判断，只在判空时去除 Unicode Zs 类空格，普通字符串保留原值。嵌套字符串不继承顶层空值表。可空和成员可缺失独立。bool 接受原生值、整数 0/1 及大小写不敏感 true/false、文本 0/1。整数支持 int8/16/32/64、uint8/16，精确检查值域。float64 从十进制精确解析，批准的 0–8 位小数截断向零，-1.239 截两位为 -1.23。禁止非有限或未授权的精度损失。
+  内置 SMILES、flat_smiles、is_flat 共用本行的分子解析。flat_smiles 去立体信息再规范化。衍生函数与普通字段通过同一转换及目标校验。预览和执行使用同一纯转换函数，行错误携带源位置、字段、目标路径和原因码。
+
+5.5  多层结构只有两种存法
+
+  逻辑值为标量、列表、对象、映射的任意有限组合。结构不齐、任意空层和列表内 null 直接表达。Probe 的推荐文本和有限路径是证据，不能按其探测深度、示例长度或成员上限裁剪真实数据。规则路径的通配成员和字面键分离，按上游 ~0、~1、~2 编码解析。错误路径用字符串键和整数下标，例如 ["items",0,"atoms",1,"xy",1]。
+  preserve         默认。保持原始层级、顺序、长度、缺键与 null，按已批准的叶类型转换。禁止展开多行、笛卡尔组合、补齐不等长子列表或过滤出错元素。
+  item_json_text   只用于外层列表。每个非 null 的直接子列表或子对象只编码一次，生成紧凑 UTF-8 JSON 文本。外层 null、空列表和 null 元素原样保留。列本身仍为列表。内层再深也不重复编码。
+
+  输入                         preserve                    item_json_text
+  [[],[]]                      [[],[]]                     ["[]","[]"]
+  [[[1],[2,3]],[]]             [[[1],[2,3]],[]]            ["[[1],[2,3]]","[]"]
+  [{"x":[1,null]},{}]          [{"x":[1,null]},{}]         ["{\"x\":[1,null]}","{}"]
+  [null,[],{"x":1}]            [null,[],{"x":1}]           [null,"[]","{\"x\":1}"]
+  [1,[2],"[2]"]                [1,[2],"[2]"]               不开放，文本与真实列表有歧义
+
+  标量一维数组沿用元素类型选择。顶层对象默认保留。全空列表只说明成员未知，已有明确容器契约时才能选逐项文本。后续分片出现不适用的标量时按 ITEM_NOT_CONTAINER 报该下标，不改变已批准存法。原生字符串形如 "[1]" 不做二次解析。显式声明的旧 array<object> 允许将字符串成员按 JSON 对象解析一次，解析结果必须是对象。仅明确声明的旧列表字面量允许受限解析，禁止求值任意代码。
+  JSON 解析拒绝重复键和非有限数，保留精确大整数及小数。逐项文本按 Unicode 码点顺序递归排列对象键，确保 UTF-8 无多余空白。整数写十进制，小数以精确十进制最短非指数形式输出，去无意义尾零，负零写 0，数值不经 JS Number 或先转 float。MAP 只在键为不重复合法字符串且批准时转对象，否则按键值对数组表达或拒绝。Parquet 已定型 STRUCT 读出的 {"model":null} 与原始 CSV 的 {} 分别核对。
+  MongoDB 使用原生 BSON 兼容树。PostgreSQL 同质一维标量用 T[]，对象数组可用 JSONB[]，对象、不等长矩阵、多层或异构列用 JSONB，逐项文本用 TEXT[]。若需要保留 JSON null 与 SQL NULL 两种成员语义，事先选整列 JSONB。嵌套数值、时间或二进制超出目标表示能力时要求明确转换，禁止隐式转字符串。超出服务器深度或大小时隔离整行，不能按展示限制截断。
+
+
+06    全时间类型契约
+
+6.1  统一入口
+
+  先做空值判定，再识别语法、日历和时区，随后按目标精度量化，最后交驱动。CSV 与 Parquet 字符串列共用同一解析器。原生 Arrow 列读取类型、单位、逻辑时区和整数值，不先变 Python 浮点秒、pandas 浮点时间或丢纳秒的 datetime。日期、钟面时间、本地日期时间、绝对时刻、时长是不同语义。
+  文本使用公历 YYYY-MM-DD 和 HH:MM:SS，可附 1–9 位秒小数。日期和时间之间允许 T 或空格。时间戳允许末尾 Z 或 ±HH:MM，校验偏移小时 00–23 和分钟 00–59。沿用 post1 的去首尾空白和严格整串匹配。3.10 解析前拆出小数与偏移，Z 显式规范为 UTC。拒绝不合法日期、闰秒、24:00、超过 9 位小数、歧义地区日期、无单位整数以及隐式“本机时区”。扩展格式必须先形成明确的 Plan 规则。
+  可移植日历范围为公元 0001–9999，时区变换后也须可表示。时区名由带时区的原生 Arrow 提供时按已编码时刻处理，不重复套偏移。没有偏移的文本不猜夏令时。只有 IANA 地区名字、没有确定偏移且处于歧义或缺失时段的输入拒收，要求明确偏移。原生 null 与批准的空值进入可空规则。字符串 "null"、"NaT"、"infinity" 不自动视为空值或合法时间。
+  时间戳纳秒精度统一以有符号整数处理。源单位 s、ms、us、ns 分别按精确整数换算，避免定宽乘法溢出。对时刻以 UTC epoch 为基准向负无穷取整，BSON 毫秒为 ns // 1_000_000，PG 微秒为 ns // 1_000。不四舍五入。钟面时间和无时区日期时间按日内正数截去尾数，不能进位到次日。对有符号时长使用向零截断，见 6.3。
+  原生 Arrow timestamp[s/ms/us/ns]、date32/date64、time32/time64、duration 及可读的 interval 按真实 Arrow schema 分派。旧 Parquet INT96 的单位必须显式核实。原生时区已丢失或超出可读范围时报告证据缺口。Parquet 底层选用的逻辑类型与 Arrow 扩展元数据分开核对，不凭物理整数猜时间。
+
+6.2  物理映射
+
+  目标                         接受的输入与规则
+  MongoDB BSON Date            1.3.9.post1 datetime 接受含完整日期和时间的文本、Python datetime 或 Arrow timestamp。无时区当 UTC，有偏移换算 UTC，降至毫秒。用带时区 UTC datetime 编码并在回读时启用时区感知。禁止把 ISO 字符串留在 BSON 字段中冒充 Date。
+  PostgreSQL DATE              纯日期文本、date32、日期语义有效的 date64 或 Python date。禁止无意剥离时分秒。批准从时刻提取日期时先换 UTC 再取日，输出日期。
+  PostgreSQL TIME(6)           纯钟面时间文本、time32/64 或无偏移 time。保留日内时分秒至微秒。带偏移又无日期的值拒绝，避免跨日信息丢失。无需引入 TIMETZ。
+  PostgreSQL TIMESTAMP(6)      无时区日历时间原样保存。输入带偏移或 Arrow tz 时，只有 Plan 明确选择“UTC 后移除时区”才可写入，先换 UTC 再剥离标记。禁止驱动静默丢时区。
+  PostgreSQL TIMESTAMPTZ(6)    对带偏移输入先换 UTC。对无偏移输入按 UTC 解释并在预览明示。用 UTC 会话读回相同时刻。原始偏移和地区名若有业务价值，另经批准映射字段保存。
+  PostgreSQL INTERVAL          按月、日、微秒三元组保存，见下节。禁止用普通时间戳或估算的固定日数替代日历月。
+
+  MongoDB 没有独立的日历日期、钟面时间及日历时长物理类型。显式 DATE → UTC 午夜可作为批准转换，默认 post1 datetime 不吞掉纯日期。只有 TIME 或 INTERVAL 时如无日期锚点，不能自动声称是绝对时刻。按明确批准的日内微秒数、时长对象或指定日期的派生时刻转换，否则确认前提示用户选择。目标仍为 Date 时必须具备完整日期和时间。嵌套时间在 BSON 可用原生 Date，PG 原生时间列及一维数组保留原类型。JSONB 或逐项 JSON 文本内没有原生日期，须先明示 UTC ISO 文本或时长对象等表示。
+  PG COPY 按批准的显式类型传输，事务内固定 TimeZone=UTC、DateStyle=ISO, YMD、IntervalStyle=iso_8601。精度降到目标值后才编码，不让服务器对多余纳秒再次舍入。已存在列若 typmod 精度较低，须明确批准更低精度的转换或阻断。回读比较按存储精度和逻辑类型，禁止比较本地展示字符串。
+
+6.3  INTERVAL
+
+  文本接受 ISO 8601 子集 [+-]P[nY][nM][nD][T[nH][nM][n[.fffffffff]S]]，至少一个分量，T 后须有时间项。分量顺序固定，只有秒可有小数，前导符号作用全体。周可单独写 PnW 转 7n 日。拒绝自由拼接单位、分数月、混合周和歧义的月/分钟。结构输入接受明确标注的 months、days、nanoseconds 三元组，各分量可带符号。固定 duration 仅映射为时间分量。
+  年换成 12 个月，日保留日，时分秒换成精确整数纳秒。时间分量 us = sign(ns) × (abs(ns) // 1000)。负 1ns 时长为 0 微秒，负 1001ns 为 -1 微秒。months、days 各校验有符号 int32，微秒校验 int64 和驱动可表达性。P1D 和 PT24H 分别为 (0,1,0) 与 (0,0,86400000000)，禁止强制归一为同值。
+  传输使用受控的分量文本如 "1 mons 2 days 3000004 microseconds"，或等价无损类型适配，禁止通过 timedelta 吞掉月份。回读和冲突判断对年月、日、时分秒分别提取，例如由 EXTRACT(YEAR)×12+EXTRACT(MONTH)、DAY、HOUR、MINUTE 和精确 SECOND 构造三元组。禁止仅用 EXTRACT(EPOCH)、默认 timedelta 或 PG interval 等号判断日历等价。
+
+6.4  最少可复核向量
+
+  2026-12-11T09:02:03.123456789+08:00    UTC 为 01:02:03.123456789，MongoDB 为 .123Z，PG 为 .123456+00。
+  2026-12-11 01:02:03.123456789         无时区写 UTC 时刻同上，写 TIMESTAMP 保留 01:02:03.123456。
+  1969-12-31T23:59:59.999999999Z        MongoDB 为 1969-12-31T23:59:59.999Z，PG 为 1969-12-31T23:59:59.999999Z。
+  2024-02-29 / 2023-02-29                前者为 DATE，后者拒收。23:59:59.999999999 → TIME 23:59:59.999999。
+  P1Y2M3DT4H5M6.123456789S             PG 保存 (14,3,14706123456)。P1M 与 P30D 保持区别。
+  空、原生 NULL、字面量 "null"         分别按空值标记、nullable 及解析规则判断。时间错误与普通字段应用同一行策略。
+
+
+07    目标契约与受控演进
+
+7.1  共用语义
+
+  每个有效源位置最多生成一个业务文档。业务记录只包含 _id、批准的业务字段和 run_id。未经明确投影不得加入 plan_id、批号、分片号或技术前缀。_id 是唯一且非空的稳定标识。源与目标按字符串或整数的已批准类型等值，禁止把 "001" 与 1 合并。重复键不在客户端删去，保留原位置与后续判断机会。
+
+  TargetAdapter
+    inspect(connection, target) -> Snapshot
+    diff(snapshot, projection, indexes) -> ChangeSet
+    apply(connection, approved_changes) -> BoundTarget
+    write_batch(bound, batch) -> PerPositionResults | Uncertain
+    resolve(bound, pending, rebuilt_batch) -> Resolution
+    read_examples(bound, keys) -> Documents
+
+  对每一有效位置，以该 _id 在目标中已存在的值为准。目标无此键时，按源序第一个成功写入的合法位置胜出。目标中原有记录优先于本包所有候选。第一次合法写入后，用其最终值判断本包后续同键行，不能仅按行号把其余行全部算作跳过。
+    inserted    有成功写入证据的本次新记录。
+    skipped     已核实的同键等值记录，任何 run_id 均适用。关闭冲突检查时，未比值的重复位置按写入结果记 skipped，原因标为 DUPLICATE_UNCHECKED，单列待复核，不能据此认定数据相同。
+    conflict    同一业务 _id 对应不同的批准业务值即为数据质量问题。check_conflicts=True 时在入库阶段判定，保留首条，后来者记 rejected，stage=conflict，进入 outstanding。不得记作普通 skipped。已知差异不因关闭比较而消失，事后查实的冲突按 10.5 处理。
+    rejected    可定位的源转换或目标行级拒收按批准策略隔离。conflict 为其中一类，不单独重复加总。
+    unknown     只在本包尚未查实的写入结果内存在，不能计入已结算统计。
+
+  质量维度    outstanding 是需要处理的源位置集合。它与 inserted / skipped / rejected 这三个互斥的写入结果分开统计。conflict 只占 rejected 中一个位置，同时进入待处理清单，不再加到 read。已确认等值的跳过自动排除。未处理源行、写入状态未明的 pending 和尚未比较的同键行都不能直接认定为已证实的冲突。确认冲突可继续处理合法后缀，无需进入 needs_review。
+
+  比较范围为本次 Plan 批准写入的全部业务投影，包括衍生值。排除 _id 本身、系统 run_id、其他历史列及未投影字段。若 plan_id 是用户业务字段，正常参加比较。配置中无额外的任意比较子集。按目标规范化后的真实类型、数值、精度、完整路径和值比较。两个 null 等值，缺键不同于显式 null，数组有序且重复项保留，对象忽略键顺序。文本逐项存法比较实际编码文本。整数不同 BSON 位宽需按批准物理类型核验，布尔不可当整数。PG JSONB 数字按精确数值比较，不把 JSON 数字和字符串混同。既有对象中本次未投影的同级属性不制造假冲突，批准整棵子树时比整棵。
+  冲突判定只针对可比较的有效文档。不可比较的系统故障停止任务。其他唯一索引冲突不是 _id 重复。默认 on_duplicate=skip、on_invalid=quarantine、quarantine_write_errors=True。源错误 stop 时只结算此前合法前缀，首错位置不消费。明确的目标行拒收按开关隔离或停在错误位置。冲突开关独立，开启时异值隔离。max_rejected 是累计上限，超过才停止新包。对已经提交的整包结果如实结算并说明超限量。
+
+7.2  一次审批和执行顺序
+
+  只读检查 → 展示结构变化、锁影响和实际动作 → 一次批准并冻结 → 创建 Run → 启动后核对目标 → 自动应用 → 写入。人工确认不产生业务 DDL，正式运行没有第二个索引或建表审批按钮。审批已失效须重新出具 Plan，不能绕过差异校验。
+
+  情形                                  执行动作
+  目标不存在                            自动建立批准表或集合及索引。需已有可用的服务端和 PG 数据库、可写 schema。
+  已存在且定义相符                      直接复用，幂等核验索引定义。按连入的真实实例和限定名检查。
+  PG 新增可空列                         ADD COLUMN，原有行保持 NULL。新表可一次建齐非空列。
+  PG 同符号安全整数拓宽                 允许 SMALLINT → INTEGER → BIGINT，可跨级。物理未变只校验逻辑值域。
+  两端新增获批索引                      名、键及顺序、唯一性、方向、方法和条件全部相符才算已有。新建单列或复合索引。
+  源列消失或本次跳过                     不发 DROP，不推断改名。已有列不写时须允许省略、可空或由库合法生成。
+  显式删列、改名、收窄、主键或约束改变    整份阻断确认，给出字段和外部处理建议。
+  标量与复杂类型互转、非兼容存法或时区变化  整份阻断。物理均为 JSONB 也须检查已知逻辑语义。
+  非空表新增无默认值的非空列             整份阻断。白名单只自动增加可空列，其他非空列变更也交外部处理。
+  既有业务表无 _id 或 run_id             确认前阻断，列明缺项。先外部适配，服务不补齐历史行。
+
+  PG 使用合法引用后的限定标识符、参数与固定类型白名单。逻辑 int8、int16、uint8 对应 SMALLINT，int32、uint16 对应 INTEGER，int64 对应 BIGINT，均保留逻辑上下限。缩小源值范围可以沿用宽物理列，不自动收窄。时间列和数组不应用整数拓宽。源字段只有经新 Plan 批准才可触发表变化。
+  PG 新表最小形状为 _id TEXT PRIMARY KEY 或 _id BIGINT PRIMARY KEY、批准的显式列、run_id TEXT NOT NULL。与 9.2 对应的展示示例为
+    CREATE TABLE science.molecules (_id TEXT PRIMARY KEY, v INTEGER, props JSONB, run_id TEXT NOT NULL);
+  标量文本、布尔、浮点分别投影 TEXT、BOOLEAN、DOUBLE PRECISION。时间及嵌套映射见 6.2、5.5。按既有约束校验可写性和长度。索引只自动新增已批准的普通单列与复合索引。多个键按批准顺序及方向编译。已存在的额外唯一性需单独核验。
+  结构前态 before、预期 after 和有序动作在审批后不可改变。启动时先核对身份并处理旧 pending。首次准备时实况等于 before 才应用，等于 after 可幂等复用。其他漂移终止，要求刷新审核。已有已结算数据时若原对象消失或已换身份，不允许自动重建后沿用旧游标。业务首包失败不撤销已提交的结构变更。
+  实例识别使用去凭据的规范端点标识、数据库和限定名，加可获取的稳定服务端身份、PG relation OID 或 MongoDB collection UUID。初次创建后记录实际对象身份。不会对连接串本身做摘要当身份。凭据轮换且身份相同可继续。无法判明是否同一实例时拒绝换目标续跑。
+  PG 获取以目标限定名为粒度的事务级 advisory lock，已有对象再按需加表锁，锁内读取目录。建表、加列、拓宽、普通 CREATE INDEX 在同一 DDL 事务中按序核实。DDL 使用有限锁等待。失败回滚全部动作。COMMIT 回执丢失重读实况，before 安全重试、after 补记、第三种结构报漂移。PG 建索引不使用 CONCURRENTLY。不同运行抢写仅由本库策略处理。
+  MongoDB 的 check_target 按以下顺序处理存量集合。免扫描仅限历史文档的 run_id 核查。每次仍按当前对象核实权限、_id 索引、校验器、索引定义和审批前后结构。集合与索引按批准动作逐步创建、逐步重读，中断后只补缺失的相同动作。
+    ① 取得真实实例标识及当前 collection UUID。优先查询统一控制库。历史批准 Plan 中已绑定该实例及 UUID，或 Run 的已核验建集合结果记录了该身份，即直接通过历史文档检查，读取业务文档数为 0。使用既有 plan_json 和 cursor_and_schema_json，不增表。只有库名、集合名、地址或预期建集合动作不能证明命中。同名重建、换实例及 UUID 不符均不能复用。
+    ② 未命中时检查现有校验器和空集合。明确不兼容的约束阻断。具有可信且兼容的必填约束时按约束核验，校验器缺失或不足以约束 run_id 时采用以下有界检查。空集合按批准结构准备首写。
+    ③ 首次接入无有效校验器的外部非空集合，只对前 1,000 条文档做投影核查。例如 collection.find({}, {"_id": 1, "run_id": 1}).limit(1000)，按返回顺序在客户端检查，发现首个缺 run_id 的反例即停并阻断，提示先外部适配。禁止先过滤缺失再 limit，禁止全量计数、全表排序或在后台启动时补做全扫。
+    ④ 界面明确显示“外部存量集合须先确认已完成外部脚本适配”，同时展示实际样本量和结果。样本无反例只表示该范围内未发现缺失。随同一次 Plan 审批记录目标身份和核验依据，无第二次人工审批。只读预检不产生历史批准记录。
+
+
+08    PR3a    MongoDB 直接写入
+
+8.1  物理约束
+
+  一个 worker 复用受控 MongoClient。采用显式可确认写关注，生产建议 majority，使用主节点并按部署核实读关注。禁止 w=0。对每条完整文档进行可编码性与大小检查，包含 _id 和 run_id 的总大小不得超过服务端 BSON 文档上限，通常 16 MiB。对象和数组都计入 100 层嵌套限制。默认 max_document_bytes 沿用 139 的 8 MiB，允许显式提高到服务端上限。单文档预算不得大于批次字节上限。按服务端批次与消息上限及本地字节预算裁切。保持全局源位置映射，不依赖驱动分段后的局部计数。
+  int8、int16、int32、uint8、uint16 使用 BSON int32，int64 强制使用 bson.int64.Int64，含数值很小时。bool、double、string、Date、对象和数组原生编码。索引路径按真实层级处理。字面点号键和美元前缀按服务端与索引能力检查，不能直接使用时要求显式别名。读取比较时保持完整父对象或使用精确取键能力，不把字面点号当层级拆分。
+
+8.2  有序批与恢复
+
+  ① batch 保留有序的 src_pos、业务键与编码结果。剔除已判定转换错误而不改其源位置，不对同键记录先去重。以 insert_many(..., ordered=True) 或等价的有序 PyMongo 批操作提交。
+  ② 成功回复只结算确认范围。遇到可定位的首个 writeError，核实 nInserted、错误 index、已尝试前缀和未尝试后缀。只有确认属于 _id 唯一约束才按重复键处理。查值时按第 7.1 节分类。非主键唯一索引、校验器拒绝等按写入策略处理。隔离后继续尚未尝试的后缀。不能把整个批次或后缀算成功。
+  ③ 第一次明确发生 _id 重复后，仅对同包尚未尝试的后缀按业务 _id 在内存分组。每组保留按源序排列的全部原 src_pos、候选值和位置映射。已确认前缀及触发重复的位置不重投。对已知存在的键直接按第 7.1 节逐位置归类，必要时将后缀各键按有界批量回查，关闭冲突检查时只取键。正常首发路径不预分组、不预查整批。
+     对尚待写入的每个键只取当前最早合法 src_pos 作为代表。代表按原 src_pos 升序交给 insert_many(..., ordered=True)。物理批次的 error.index 先映射到代表，再还原源位置。代表成功时仅该位置算 inserted，组内其余位置按已确定的最终值和冲突开关分别归 skipped 或 conflict。若代表被并发抢写，按已存在键处理该组尚未结算的位置。所有组员都保留源位置，禁止仅按组内次序推断跳过。
+     代表遇到可隔离的非主键错误且未写入时，仅拒收该位置。将本组下一候选与未尝试的其他代表按原位置重新排序再提交。策略要求停止时在首错前结算连续前缀，不越过首错。网络错误先处理 ④，不把未确认的代表或整个组算成成功。
+     例    目标已有 A=1，依次输入 A=1、B=2、B=3、C=4、B=2。首个 A 触发重复后，后缀只提交位置 2 和 4。正常回执下开启检查的五个结果为 skipped、inserted、conflict、inserted、skipped。关闭检查时仅位置 3 改为 skipped。
+  ④ 写关注异常、超时或连接断开时，合并可证实前缀的真实结果，剩余位置只在同一 pending 上恢复。按冻结输入重建候选，分批查询目标中相应 _id 及批准列。等值一律 skipped，异值按冲突开关，禁止因 run_id 相同推定新增。若可确认未写，仅对未写的原位置按序重试。读取不到且写入仍可能在途时，先以同一确定性键安全核对或幂等重试，再复查。只有数据库真实结果在断连或超时后仍不可判明，才转 needs_review。
+  ⑤ 目标样例回读与写入确认分开。可在统计中保存少量已确认位置供按源重建主键，不保留全部成功键。展示读取失败时标注诊断，不能撤销已确认写或重复提交。回读文档必须排除未批准的敏感连接信息，内部科研数据样例保留有诊断价值的原始值。
+
+
+09    PR3b    PostgreSQL COPY 与集合式投影
+
+9.1  事务边界与写入路径
+
+  psycopg 3 使用固定物理会话。会话初始化时创建一次 TEMP TABLE ... ON COMMIT DELETE ROWS，单独完成初始化事务。后续所有包复用该表，不按包 CREATE/DROP，不创建持久暂存表。连接结束由服务器销毁。连接池需保证会话亲和性并在归还时清理。断线重连重建空临时表，不把临时表当恢复凭证。临时表不由 autovacuum 维护，仍有目录、排序、临时空间和会话开销。
+  一个包一个 READ COMMITTED 事务。COPY、集合写入、位置分类与一致性检查必须使用同一连接和同一事务。先完成包内转换、值域、必填、JSON、时间与 COPY 编码检查，再开启目标事务。正常路径不做全表键扫描、逐行数据库调用、循环 SQL 或逐行 SAVEPOINT。关系名全限定，用户字段用 psycopg.sql.Identifier。临时列用内部代号，防止真实源列名叫 src_pos、rn 等造成碰撞。
+  COPY FROM STDIN 采用预编码的有界字节块和 psycopg copy.write。编码阶段在数据库事务外进行，传输时仅顺序泵送块。首选文本 COPY 的稳定表示，UTF-8、制表符分隔、LF 行尾、未转义 \N 单独表示 SQL NULL。先按目标类型生成合法 PG 文本，再做一层 COPY 转义，包括反斜杠、制表、CR、LF。字面 "\N" 和 SQL NULL 必须可区分。数组按 PG 数组规则编码，空、含 null、含文本 "NULL" 分开测试。JSONB 仅编码一次，合法 Unicode、NUL 和精确数值在发包前校验。禁止拼 VALUES 或在服务端启用跳错丢行。传输实现若改二进制，必须逐类型证明其 OID、长度与编码一致。
+  PG 包内先核对批准对象及受影响列，在目标事务内保证投影所依赖的结构稳定，使用有限锁等待。事务只包含正常行的数据库操作，转换阶段已有拒收以位置合并。只对当前包做窗口排序，保持先后顺序以 src_pos 为准。src_pos 是分片原始记录号，补写时可不连续。所有业务列均用审批映射显式列举。主键需有可用于 ON CONFLICT 的立即生效唯一约束。
+
+9.2  集合 SQL 契约    下例仅演示文本键、数值 v 与 JSONB props
+
+  临时表每会话一次。业务表为 science.molecules，c1 对应 v，c2 对应 props。命令中 %s 表示驱动参数，真实列数从已批准 Plan 生成。
+
+    CREATE TEMP TABLE ingest_batch (
+        src_pos BIGINT NOT NULL,
+        k TEXT NOT NULL,
+        c1 INTEGER,
+        c2 JSONB
+    ) ON COMMIT DELETE ROWS;
+
+  valid_batch 为本次允许投影的全部有效位置，包含同键的每一个源位置，已排除转换失败、可定位的目标拒收及停止点以后的行。下例假定临时表恰好为这个集合。采用额外过滤关系时，两条语句与计数均使用同一有效集。有效集为空时直接结算已知结果。
+  包事务内先 COPY pg_temp.ingest_batch (src_pos,k,c1,c2) FROM STDIN，再执行语句一。语句二只在开启冲突检查且存在未插入位置时执行。
+
+  语句一    每键只向唯一约束提交一个包内首个有效候选。将实际插入的键映射回其唯一首位置。
+
+    WITH ranked AS MATERIALIZED (
+        SELECT b.*,
+               ROW_NUMBER() OVER (PARTITION BY k ORDER BY src_pos) AS rn
+        FROM pg_temp.ingest_batch AS b
+    ), written AS (
+        INSERT INTO science.molecules (_id, v, props, run_id)
+        SELECT k, c1, c2, %s
+        FROM ranked WHERE rn = 1
+        ORDER BY k
+        ON CONFLICT (_id) DO NOTHING
+        RETURNING _id
+    )
+    SELECT r.src_pos
+    FROM ranked AS r JOIN written AS w ON w._id = r.k
+    WHERE r.rn = 1;
+
+  仅保留本包返回的 src_pos 数组。它是暂定成功集合，尚未提交。窗口分组键 k 就是 _id，逻辑等价于 ROW_NUMBER() OVER (PARTITION BY _id ORDER BY src_pos)。窗口排行不丢弃任何源位置，后续所有行仍在临时表里。
+
+  三个互斥分支    inserted_pos 是语句一实际 RETURNING 映射回的非空值、无重复位置数组，允许长度为零。先验证每个位置属于 valid_batch。异常、重复、越界或数量超出输入立即回滚。不得以不同键数代替 len(valid_batch)，也不按驱动回传顺序猜位置。
+
+    ① len(inserted_pos) == len(valid_batch)
+       全部有效位置暂记 inserted。无论冲突开关为何值，跳过语句二，无目标表回读。
+    ② len(inserted_pos) < len(valid_batch) 且 check_conflicts=False
+       返回位置暂记 inserted，其余有效位置记 skipped。跳过语句二，不读目标业务值，不声称已比较相等。
+    ③ len(inserted_pos) < len(valid_batch) 且 check_conflicts=True
+       返回位置暂记 inserted。仅在此分支执行语句二，传入唯一参数 inserted_pos。没有新增时传空 bigint[]，不传 NULL。只把未插入的源位置关联到目标表，包括本包同键的后来者。
+
+  语句二    仅用于分支 ③。以 READ COMMITTED 的新语句快照判定剩余位置。
+
+    SELECT b.src_pos,
+           CASE
+             WHEN t._id IS NULL THEN 'verify_missing'
+             WHEN t.v IS NOT DISTINCT FROM b.c1
+              AND t.props IS NOT DISTINCT FROM b.c2 THEN 'skipped'
+             ELSE 'conflict'
+           END AS outcome
+    FROM (
+        SELECT b.src_pos, b.k, b.c1, b.c2
+        FROM pg_temp.ingest_batch AS b
+        WHERE b.src_pos <> ALL(%s::bigint[])
+    ) AS b
+    LEFT JOIN science.molecules AS t ON t._id = b.k
+    ORDER BY b.src_pos;
+
+  语句二返回的位置集合必须与 valid_batch 扣除 inserted_pos 的结果完全相同。按 src_pos 合并两路结果，再并入先前已定位的拒收。空数组对应全部有效行待比。数组成员不得含 SQL NULL。每个源位置恰有一个结果，两个快路径也执行覆盖校验。所有分支都要成功 COMMIT 才能结算，COMMIT 失联遵守 9.3 与 T2。
+  业务值按 7.1 比较。JSON 部分投影按精确路径区分缺键与 JSON null，时间间隔按第 6.3 节拆分，无业务投影时空集合比较为真。临时列与目标的类型和比较规则一致。确认前阻断可悄悄吞行、改键或改值的触发器及不能满足已选隔离策略的未知约束，确保语句一未返回的合法位置只有 _id 重复这一可接受原因。
+  分支 ③ 使用新语句的原因    READ COMMITTED 下 ON CONFLICT DO NOTHING 可能因另一会话刚提交而跳过，即使该行不在第一条语句的快照。第二条语句可见本事务写入及此前已提交的竞争结果。两条语句仍在同一包事务中。
+  投影结果数须等于有效行数，暂记插入数须等于实际返回数。verify_missing 或位置异常时回滚本包，重读并检查目标变化。确认已回滚的冲突按临时错误有限重试，持续可见的异常为 failed。只有提交状态因失联仍不明才是 needs_review。成功 COMMIT 后才允许提交控制面。允许不同任务并发追加，禁止把并发 UPDATE、DELETE、换表也当成只追加语义。
+
+9.3  拒收、隔离与失联
+
+  源类型、时区、非空、长度等可判定的行错误在 COPY 前定位，按策略建合法输入集。可表达为集合判定的目标限制先对本包生成拒收位置关系，再从 ranked 和语句二中一致排除。此时首行指剔除这些错误后的第一行。其他唯一键冲突不得伪装成 _id 冲突。普通二级索引可自动建立。对额外唯一性、CHECK、触发器或外键，须在目标检查中说明能否按批准的拒收策略一次定位。无法提供时阻断相应方案并指出具体约束，见 G03 T1。
+  COPY 格式错、未知约束、锁超时、连接或事务异常先区分行错与整包错。事务内任何不可定位错误整包回滚，不做逐行尝试或二分拆批。已知的行拒收且配置停止时，只对首错前缀执行集合投影，首错及后缀不消费。未知错误导致整包回滚时不得猜测首错位置。已知失败且非暂时性时保留起点、返回 failed 及 SQLSTATE 和已清理的定位信息。没有成功提交就不能计为已写或把整包当坏行。
+  COMMIT 之前连接中断且可确认未提交时，重连后按原包重建临时表并重试。COMMIT 应答丢失时，在主库新会话集合回查本包候选键。可以把冻结候选重新 COPY 进新的会话临时表用于对照。目标已存在的等值记录归 skipped，异值按开关。缺失部分经确认后继续受唯一约束保护的集合投影。目标可确定时即结算。只有仍不能判明的包进入 needs_review。
+  无需新增目标端永久回执表。暂存成功、RETURNING 成功、COMMIT 已确认、控制库结算是四个不同的时点。失联后若缺少可靠的已确认结果，按当前目标内容归类，不能凭 run_id 反算哪一包插入。
+
+
+10    七状态、单包结算和故障恢复
+
+10.1  唯一状态集合
+
+  prepared       已创建，未启动。原因 NEW 或 REPAIR。
+  running        执行中。phase 记录连接、核验、DDL、读、转换、提交、核对、发布。启动和发布都不另建状态。
+  retry_wait     已判定为临时故障，记录下次时间、次数和待重试阶段。
+  paused         安全暂停。原因 LIMIT 或 USER。发布完成后才能展示已暂停。
+  needs_review   仅 WRITE_OUTCOME_UNKNOWN。写入期间断连或超时，回查后仍无法确定真实写入状态。保留原包。
+  failed         可明确说明的任务停止。示例为 AUTH、SOURCE_CHANGED、SCHEMA_DRIFT、ROW_STOP、REJECT_LIMIT、RETRY_EXHAUSTED、PUBLISH_ERROR。
+  completed      全部计划位置结算、未决清空且拒收和跳过两类结果均已按需发布并核对通过。原因 CLEAN 或 WITH_REJECTS。另显示是否存在跳过。
+
+  prepared / paused → running。running ↔ retry_wait。执行中可转 paused、failed、needs_review 或 completed。failed 在故障消除且原绑定有效时可恢复。needs_review 再启动先只读复核，判明后继续原包，仍不明则原地停留。completed 只读。需要新规则或新来源时新建 Plan 和 Run。
+  暂停、启动及重试通过状态、revision、owner_id、当前启动标识共同核验。相同启动请求重交返回原执行信息。已结束的旧请求不能在暂停后重新占有任务。start_run 的 expected_revision 来自 get_run 或 create_run 返回值。先查是否为当前同一请求，再以期望 revision 做条件认领，拒绝过期操作。活动进程退出由运行锁释放和当前所有权确认，心跳只用于显示。
+
+10.2  提交流程
+
+  1  按冻结输入定位，先恢复上次 pending 或两类结果发布，再开始新包。冻结本次 end_record、包行数和字节预算。整个运行最多一个 pending。
+  失去执行者时，先查运行锁、所有者和最后一次控制提交。已退出且残留 running / retry_wait 的任务允许按原请求和额度重新认领。写请求可能已发出时视为连接丢失，先查目标，不盲写。确认未进入业务写入时从原边界继续。活动执行者持锁时一律只挂接。
+  2  转换、提取坐标，依策略截出可消费前缀。写目标前以短事务记录 pending，包括准确范围和前后游标。来源失去边界不继续。全包为已知行拒收时也按同一提交协议处理。
+  3  释放控制锁后交目标适配器。核对一位置一结果。出现只部分确认的有序写时保留可靠前缀，按剩余位置恢复。结果未查实时不越过包边界。任何重试均复用原始键、顺序及位置。
+  4  按类别、分片和结算范围写不可变 Parquet 片段，仅为本包非空类别建片。所有应有片段同步完成后才更新控制库。在一个控制事务中校验 revision、增加结算计数、移动游标、提交共用结算水位并清除 pending。若成功前缀和未处理后缀需要分开，原子结算前缀并保留后缀的原始起点。
+  5  只在控制提交后释放相应工作数据。控制提交应答丢失先重读 revision、游标和 pending，已推进则不再计数。不可变片段已落地、游标未动时校对源位置与内容，绝不重复追加。游标是推进依据，文件存在本身不是成功凭证。
+
+10.3  故障恢复矩阵
+
+  触发点                         处置                                                        结果
+  启动前控制库或目标认证失败      不执行 DDL，更新凭据后重开                                  failed / AUTH
+  源改变、结构漂移、权限不足      停在未结算位置并保留已完成事实                              failed，给出实际原因
+  DDL 提交应答丢失                核对 before/after 或集合分步实况，不重复执行已完成动作       已知则继续或报漂移，真实写入仍不明才待核
+  写前已有 pending                无已发请求时按原范围继续，禁止按新参数切包                   running
+  MongoDB 已回部分结果            核实已确认前缀、错误项和未发后缀，只处理仍需操作的位置       同一包内继续
+  PG COPY 出错或事务已回滚        回滚数据不计成功。临时错误重试，否则保留起点                 retry_wait 或 failed
+  写入超时，回查全为等值          一律 skipped，不推断历史批次归属                             继续下一包
+  写入超时，回查有异值            开启冲突检查则隔离，关闭则跳过。原值不变                     继续下一包
+  写入超时，回查部分缺失          核实可见性与在途操作，同确定性键补写缺失项，重新核对         能判明就继续
+  断线后主库持续不可查            只做安全核验，退避耗尽仍不能确定真实写入状态                 needs_review，保留 pending
+  仅新增与跳过计数归属不明        使用当前业务值归类，不维护所有权账                           不停机
+  明确永久性拒收                  可定位行按策略处置，系统性故障停包                           rejected 或 failed
+  任一结果写片或合并失败          保持原文件及已确认水位，补写文件，不重投已结算业务行         failed / PUBLISH_ERROR
+  中心结算返回超时                重开控制库核实结果，已结算不重复，未结算按原范围复核         重试控制面
+  进程退出、浏览器关闭            查锁、owner 和 pending，活跃任务只挂接，已退出按原运行恢复   不产生第二写者
+  写入样例回读失败或清理失败      仅记诊断，保持真实计数和状态                                 不重新写入
+
+  “只差归属”与“无法确认真实状态”采用不同验收断言。例，首包已写 A=1、B=2，次包依次 B=2、C=3、C=3、A=9、D=非法整数。冲突开、行隔离。正常回执时全程 read=7、inserted=3、skipped=2、rejected=2。若次包提交后回执全部丢失，回查确认 A=1、B=2、C=3，次包两条 C 都按等值跳过，全程 read=7、inserted=2、skipped=3、rejected=2。两次目标均为 A、B、C 三条。只有回查仍无法确定时维持 read=2、pending=5。禁止为凑新增数改动真实数据。
+
+10.4  进度、限量与重试
+
+  read = inserted + skipped + rejected
+  rejected = transform_rejected + write_rejected + conflict
+  pending_rows = 当前已接纳未结算的位置数，空包为 0
+  rows_extracted = read + pending_rows
+  unread_records = expected - rows_extracted
+  expected = read + pending_rows + unread_records
+  未结算量 = expected − settled(cursor) = pending_rows + unread_records。settled(cursor) 为持久化游标之前已结算的位置数，等于 read。
+  outstanding = 未解决的质量问题位置集合。按源位置取并集，初始包括已拒收的位置（含 conflict）和额外查实的异值跳过位置，再扣除已核实解决的位置。数量取集合大小。
+  进度与质量示例    10.3 的 7 行全部结算后，未结算量为 0。A=9 与既有 A=1 不同，D 为非法整数，因此 outstanding 有 2 个位置。两条等值重复不在其中。即使回执丢失使 skipped 从 2 增至 3，质量问题仍只有这 2 条。
+
+  已提取按进入提交边界的逻辑位置计，不累加 Arrow 预读或重放。已确认插入和目标已存在分别显示。回查确认相同的数量可作为 skipped 的诊断子集，绝不双计。正常对拍的 139.confirmed_written 为旧 inserted 加 recovered_existing。回执丢失时不强求 v2 的 inserted 等于旧归属数。对账另按目标实际业务键、批准值和实际总量验证。对照 139 时，旧 awaiting_repair 可按旧跳过和拒收合计还原。新版展示已证实的问题数及未核对跳过数，不能用 skipped + rejected 充当 outstanding。completed 只表明执行完成，可同时有待处理的冲突。
+  默认每次最多处理 1,000 个源位置，None 表示全部，正整数且排除 bool。起始已结算数加本次额度形成固定 end_record，上限不超过 expected。自动重试、重连和重启同一次请求不重置额度。末包按剩余额度截断。EOF 与额度同时达到时完成优先。恢复额度小于已有未决包时先核对事实，不能把未决提交分裂重写。主动暂停在安全边界生效，退避期间可唤醒。暂停请求不能抹掉真实未知写入。
+  默认五次连续重试，等待 5、15、30、60、120 秒。第六次连续失败停止自动重试。只有已结算进展或完成分片会重置连续失败数。认证、永久约束、计划错误不盲目重试。写状态不明先查后写。进程重启保留同次请求的重试时点与次数。阶段切换及包结算立即更新，长阶段常规约 5 秒更新进度，慢调用期间显示最后活动时间。重试累计与连续数分开显示。
+
+10.5  隔离、定点补写与结果核对
+
+  rejects.parquet 列至少包括 run_id、partition_id、record_index、line_start、line_end、row_group、row_in_group、可复读锚点、document_id 及类型、stage、source_column、path_json、reason_code、reason、raw_excerpt、truncated。源列和路径保留实际名称。只对展示长度设限，不隐藏内部人工审核需要的证据。同一源位置一个主要原因，可附多条说明。失败样例不作为补写数据源。
+  run_dir/skipped.parquet 仅保留四列，顺序固定。partition_id 为原分片标识，record_index 为片内从 1 起的原始逻辑行号，document_id 为当时实际尝试的业务 _id，reason_code 为跳过原因。按批准主键类型保留字符串或有符号 64 位整数，保留文本前导零。若原 Plan 允许混合键型，统一用可逆 JSON 标量文本区分数字和字符串，不加类型列。每次跳过各保留一行，即便多个位置的 document_id 完全相同。禁止按主键去重。
+  reason_code 使用能由证据支持的原因。DUPLICATE_EQUAL 表示已比较且等值，DUPLICATE_UNCHECKED 表示关闭比较后按同键跳过，RECOVERED_EQUAL 表示失联后查实等值。仅证实键存在且未比值时同样记 DUPLICATE_UNCHECKED。开启比较后异值走 rejects.parquet 的 conflict，不写跳过文件。保留原始位置与原键，方便复核 Probe 未识别的主键争议和重新审批键生成规则后的定点补写。
+
+  共用分片与发布协议
+    ① 每个包按 rejects / skipped 两类分别选择非空行。以类别、分片和结算范围为确定性名称，写同目录临时文件，关闭、同步、原子发布为不可变 Parquet 片段。重复恢复先核验范围与内容，不把未提交片段直接计入结果。控制库在 10.2 的同一事务推进计数、下一位置和结算水位。
+    ② 暂停或终态按已结算水位分两路流式合并。只读取各自已确认片段，按源位置排好，校验位置唯一、两类互斥、总行数分别等于 rejected 和 skipped。每个非空结果以同目录临时文件完整写入后 os.replace 并同步目录。累计零跳过时不创建 skipped.parquet，零拒收不造空行。没有新跳过的后续包不得抹去以前已结算的跳过。
+    ③ 两个文件各自原子替换。所有应有文件成功后，统一更新最近完整发布水位并进入暂停或完成。任一合并中断，界面按水位提示发布未完成，仅从已结算片段重新发布，不追加旧合并文件，不重投业务行。失败或 needs_review 只发布已知前缀，不覆盖 pending 证据。可恢复的运行保留片段，最终完成并核验后才清理。只保留一套写片、合并、恢复逻辑。
+
+  质量问题与恢复进度
+    ① 原始结果    rejected 含转换错误、可定位的目标拒收和 conflict。conflict 可由 rejects.parquet 按 stage 筛选。skipped 仅作跳过明细。检查关闭时保留免回查的写入快路径，DUPLICATE_UNCHECKED 不表示等值，也不表示已经发现冲突。
+    ② 复核    人工按原键、分片和位置选择未核对记录，reconcile 按原 Plan 重建投影并对照目标实际内容。按 7.1 比较全部批准业务字段。查实同键异值立即列入本次对账的 outstanding，标明 conflict、原位置、原键及差异字段。等值排除。未成功核实的保留未核对提示，不得以“零问题”代替“未比较”。复核为显式操作，不在常规写入后追加整批回查。
+    ③ 补写与核减    以 (partition_id, record_index) 为唯一统计单位，不能以 document_id 合并多条争议记录。基础清单从已结算拒收生成。对账视图叠加已查实的跳过冲突，扣除 applied 中已核实解决的原位置。允许直接导出复核结果或将所选位置交给补写，沿用 selection.parquet。原 Run 的 skipped、rejected 和已发布文件保持不变。运行摘要显示写入时已知的问题数，复核视图显示覆盖范围与核减后的待处理数，避免把历史快照当作最新复核结论。重开时可按相同选择复核或使用已导出的核对结果，禁止无证据将冲突自动清除。修复后复查目标与批准的修正值相符才核减。单纯重试又遇到同键异值仍待处理。无额外永久索引。
+    ④ 进度    持久化 cursor 指向下一未结算位置。分片内下一逻辑号为 r 时，已结算数为之前所有分片的 expected_rows 之和加 r−1。补写运行用冻结选择序号计算。例，expected=100，已结算 60，pending=5，则未结算 40，其中 5 条须先回查、35 条尚未提取。仅从这些数无法判断 outstanding。未结算部分由原 Run 续作。
+
+  保留按 rejected、skipped、outstanding 和指定修正选择的能力。原始拒收与跳过仍可按源位置合并选择，以复现 139 的批量复核操作。跳过行从四列结果提取原位置和原键。Parquet 用行组行数定位，CSV 按片按序利用可用锚点，缺少锚点时单次前向读取相应分片至最后所选行。不得逐条从头重扫或创建跳过专用位置索引。
+  提交补写时校验同一观测、源身份及原目标。按原分片顺序去掉已完成补写位置，冻结选择、修正列、批准依据和版本。只转换所选行，定位所需的其他行不参与写入。修正仅作用于选中记录，未选位置不变。调整主键生成规则须按新 Plan 批准并复核新旧键，不修改既有主键约束或覆盖历史记录。修正文件不可改变目标或覆盖源文件。新 run_id 和 parent_run_id 保留原运行及历史事实。generated 使用新运行 ID 和原位置，不能对未决写入发起补写。核对已应用补写时按原位置聚合，拒绝重复修复成功的同一位置。原运行统计不可改写。
+
+
+11    Jupyter 与长任务连接协议
+
+11.1  两种入口，一种交互流程
+
+  notebook_ui(service, *, jupyter_root=None, probe_result=None, connection: Connection | None = None) 返回 ipywidgets 容器。初始化不扫数据、不写业务库。显式提供 jupyter_root 时只为授权工作根下的输出生成链接。根为 / 也不能据此开放任意文件。
+  ① 来源与历史    输入报告、选择 observation_id 或接收 run_probe 结果。显示数据集、总量、分片、版本、描述和搬移差异。可按分片覆盖。区分复制历史 Plan 与重开已有运行。
+  ② 目标与主键    MongoDB / PostgreSQL 二选一。默认“直接连接”，允许用普通文本框粘贴 URI/DSN，另有“配置别名”。单独编辑库、schema、表或集合，显示控制面与业务目标各自状态。选择主键、冲突开关、错误策略与上限。需要入库时识别所有同键异值须开启冲突检查。关闭时明确提示“重复键将跳过，不自动比较其他字段”。
+  ③ 字段与衍生    默认保留结构。按名称、待审和风险过滤，批量跳过、写入或移入父对象。点号列名不自动拆段。复杂列表仅“保留完整结构”和“每项存成文本”。混合标量时解释不适用。对比真实输入、预期值、目标物理类型与下标。长数组按需展开，数值以精确文本显示，不为每个成员建立控件。
+  ④ 一次审批    展示普通与异常样例、结构变化、DDL 或集合动作，外部存量集合按 7.2 显示适配提示与核查范围。审批按钮同时冻结映射和变更。预览默认 3 条，支持指定分片与位置。存在阻断项则定位到对应字段。启动 Run 独立于审批，执行不再弹二次建表或建索引确认。
+  ⑤ 运行与补写    显示 run_id、阶段、总数、已提取、已结算、新增、跳过、冲突、隔离、未决、剩余、最后活动、重试和下一时点。分开显示“未结算”“待处理质量问题（含主键冲突）”“未核对跳过”。允许从冲突定位到源行并对比目标值，完成后仍显示待处理数。支持限量、全部、暂停、重开、过滤原因、按原键与源位置复查、选中补写、对账和结果导出。样例明确标记“预计写入”或“目标实读”。未回读的预览不得标为真实落库。
+
+  只有一份带修订号的内存草案。切换来源、函数、字段、存法、目标或连接后按影响范围使旧检查失效。回调只绑定一次，批量回填防重入。只接纳仍匹配原 observation_id、修订、目标和请求的后台返回。异步异常经净化后显示，finally 恢复控件。重跑单元格先解绑旧监听、取消轮询，不能误杀后台任务。轮询按 run_id 读取，长时间运行由独立进程承担。
+
+11.2  直接输入与别名
+
+  直接模式    Jupyter 允许在常规 ipywidgets.Text 文本框直接粘贴 URI/DSN。程序调用使用 Connection.direct(uri)。库、schema、表或集合独立填写。无需配置文件或额外密码提示。文本框允许显示当前输入，界面可提示其可见性并在取值后清空。连接串仅用作当前会话连接输入，不复制进审批草案、预览输出或错误信息。worker 已退出时，直接模式重开须由用户重新提供连接信息。运行中的界面重连只挂接已有任务。
+  别名模式    profiles_path 参数优先，其次 DATASET_PIPELINE_PROFILES 环境变量指定的文件路径，最后 ~/.config/dataset-pipeline/profiles.json。只在显式选择别名时读取。配置可给 control、work_root、常用 targets。受控目录 0700、文件 0600、同账号可读，应用只读，禁止复制进运行目录或制品。变量只传路径。Jupyter 根目录覆盖凭据文件时部署侧需限制下载。别名文件是用户选用的受保护配置，不是 worker 交接文件。
+  两模式在进入执行前解析成同一种内存连接对象。第 11.3 节为唯一后台传递协议。明文凭据禁止进入 Plan / Run 元数据、运行目录、命令行、日志和异常堆栈。任何模式出错都不得把连接参数拼进异常。worker 在最外层捕获引导失败及驱动异常，日志按允许字段重建。Plan 只存无密目标身份和命名空间。临时别名或口令切换不得改变已批准目标。控制库为 PostgreSQL 时凭据按同样原则保护。敏感对象 repr、异常及驱动日志必须脱敏，默认记录错误类别、SQLSTATE、阶段和位置，禁止原样回显驱动连接参数、locals、异常链、URI 查询参数或调试转储。
+
+11.3  唯一 worker 协议
+
+  a. 服务短事务登记 start_request_id（即本次 request_id）、期望 revision、额度和当前运行意图。一个 run 同时只受理一次启动。可在 prepared / paused / failed / needs_review 的原状态下登记待认领请求，认领成功才进入 running，避免虚构第八个状态。
+  b. 用当前解释器的参数列表、shell=False、独立会话启动内部入口。命令形状为
+       <sys.executable> -m ingestion._worker --run-id <run_id> --request-id <request_id>
+     仅两个非敏感标识。子进程环境只保留运行必需项，无连接串、密码和访问令牌。关闭无关描述符。stdout/stderr 不挂依赖 Notebook 持续排空的长期管道。
+  c. 父进程通过本次创建的 stdin=PIPE 写入一个有限长度封包，包含协议版本、同一运行和请求 ID、控制库连接或路径、工作根、目标连接和必要运行上下文。建议 4 字节网络序长度加 UTF-8 JSON，最长 64 KiB。先校验大小，再限时一次写完并关闭写端。不得将封包保留或记录。子进程校验长度、版本、ID、完整性，读入内存后立即关 stdin，后续不使用交互输入。截断、空管道、ID 不符、超时均在写库前失败，父端只显示净化的启动错误。
+  d. worker 自建短控制连接、运行锁和目标连接，校验登记请求、Plan 与实例身份。以条件更新认领。收到启动确认后服务返回最新快照，超时先按原请求查状态，禁止重复派发。子进程早退时父端依据退出和认领状态登记失败。内核死亡前若封包未完整送达，原请求可在确认无活跃执行者后修复登记。
+  e. 完成引导后 worker 与内核生命周期分离。UI 只轮询台账。进程存活时断开、重连或换浏览器都只挂接，不要求重发目标秘密。worker 已退出且需继续时，直接模式重新输入，别名模式重新解析，仍经相同管道启动。若平台连同内核回收子进程，按原游标和 pending 恢复。服务不自动写出临时凭据文件。
+  启动确认以服务轮询控制行看到同 request_id 和新 owner 的认领结果为准。短任务已完成时读取对应的终态。无需第二条凭据通道。
+  f. 驱动在 worker 内使用内存凭据进行本次自动退避。凭据失效归明确认证错误，需换凭据重启。暂停标志可在重试等待中唤醒。进程池使用独立初始化和必要投影，禁止传递连接对象或继承未关闭的秘密管道。
+
+
+12    交付与验收
+
+12.1  1.3.9 黑盒工程
+
+  在仓库生产路径和发行包以外，保留独立的 139 与 post1 可执行环境、输入、映射、种子目标快照、预期输出和差异记录。调用旧版对外入口或原 Notebook 操作流程。不把旧内部 Python 函数直接导入新包，不把新版转换器作为旧版预期生成器。对照工程允许独立历史依赖，不能进入 v2 依赖图。
+  可复用 1.1 已有夹具。part0.csv 与 part1.csv 作为同一次 Full 的两分片，核对共 6 行。nested.parquet、deep.csv、deep.parquet 各自单独探查。以相同输入及独立初始目标运行对照，补入时间、SMILES、故障及未覆盖的操作。将每次使用的夹具摘要记到证据，不要求加载历史工作目录。
+  同一次对拍固定输入字节、Full 观测、分片顺序、主键和转换规则、空值、时区、初始目标和冲突选项。两个相互隔离的库、schema 或集合在每轮重置到同一数据状态。审批、预览、首写、限量续作、重复、拒收、选中补写及对账按相同操作顺序回放。按分片和逻辑行比源位置，按业务键比目标实读，缺键、null、顺序、文本、精度、BSON 位宽与 SQL 原生类型分开核对。
+  排除系统生成时间与运行标识的字面值，保留其引用关系。标注预期差异，单独断言替代结果，不能用“差异已批准”跳过验证。旧版无业务等价物的新增功能用手工确定的向量或独立目标读回。当前仅冻结规约，没有执行 v2 实库验收。
+
+12.2  对拍差异登记
+
+  Δ1   139 的 generated 使用 UUID4 并依赖暂存记录。v2 断言 UUID5 向量、同一运行重放一致、新运行键不同和业务载荷一致。
+  Δ2   旧的预建表或另行应用索引，改为单次批准后自动建表、增量拓宽与建索引。新表结构及禁止动作独立断言。
+  Δ3   旧技术列和本地提交标记由四表追溯及单一 run_id 取代。老目录与计划无需直接打开。用户投影 plan_id 是合法字段。
+  Δ4   旧 recovered_existing 可能单列归属。v2 仅统计有回执的 inserted。失联后已存在等值算 skipped。第 10.3 节两个 7 行结果都须通过。最终业务记录一致，且已结算位置总数守恒。
+  Δ5   原有确定规则继续对拍。旧版不支持的层级、PG 时间家族、源字段名纠错及全部批准字段冲突比较用新断言。旧日期仅以 post1 的 BSON Date 为标尺。按 T5 的补充定义，139 的跳过及拒收原始位置仍对拍，v2 单独断言同键等值排除、异值进入 outstanding、未核对单列。退出本版范围的业务目标不参与对拍。
+
+12.3  六个批次与完成定义
+
+  PR0   2026-12-13 已冻结。项目负责人与 Neon 联合批准八项决策、G03 和 40 项矩阵。Astra 高按冻结清单核实现场分支、对照程序和预算，沿用 G03 结果，随即进入 PR1。
+  PR1   从零建立 v2 模型、Probe 入口、四表存储、草案、审批和可重开的 Plan。用受控目标快照验证差异，未实现的生产目标不得绕过检查。包发现及版本区间在此落地。
+  PR2   连续 Reader、统一转换、时间、嵌套、任务状态纯规则、异常位置与 Jupyter 只读预览。覆盖全部边界向量一次。先以真实 Full 报告呈现字段和预览，不启动业务写。
+  PR3a  MongoDB。完成最小 worker、服务执行闭环、单包结算、拒收和跳过分片、实际 MongoDB 读回和有序恢复，运行共享套件的 MongoDB 参数。独立提交和合入。
+  PR3b  PostgreSQL。完成本库 DDL、时间与 COPY、集合投影、并发及事务恢复，运行同一套件的 PostgreSQL 参数。独立提交和合入。两库同版交付。
+  PR4   真实 Jupyter 浏览器、进程生命周期、凭据安全、两类结果发布与补写对账、跨重启故障注入、离线制品与最终联合验收。只测跨组件行为。变更影响前序契约时重跑相关用例，复用其编号和证据位置。
+
+  acceptance_1.2.csv 是唯一执行清单。40 个唯一编号中有 5 个双库场景，各用一行维护两个实库结果。共享集成项只定义一次，排在 PR3a。该批只要求 MongoDB 证据，PR3b 追加 PostgreSQL 证据后共同关闭。表中独立“单项”“MongoDB”“PostgreSQL”三组结果栏按适用范围填写。PR3b 不复制 PR3a 全表。任何目标未验只标该目标未验。实库用例不得以 BSON 编解码、SQL 字符串比对或 mock 代替。
+  每批记录提交号、环境、命令、输入版本、目标实读与首次差异。每一执行项有一处证据索引。要求通过、失败、未验三态，有意差异也是可判定的断言。历史测试总数仅作参照。放行需两库实读成功、关键用例无遗漏、没有未处理的未知提交、可按位置补写、真实前端和离线交付均可用。
+
+
+13    依据与定位
+
+  以 4ecee4daa85eeabc1ace99eda32726d34fd7a71e 的固定副本核对边界。本稿不要求在既有实现上逐层打补丁。
+    https://github.com/1063451124/DatasetPipeline/tree/4ecee4daa85eeabc1ace99eda32726d34fd7a71e
+    dataset_catalog/__init__.py 6、26     Catalog 协议与工厂
+    dataset_catalog/_store_common.py 21、36、50     既有两表及索引，最终以 Catalog.ensure_schema 为准
+    dataset_catalog/duckdb_store.py 18、35     ATTACH、只读与锁冲突处理
+    dataset_catalog/postgres_store.py 53、91     JSONB 信封与冷启动事务锁
+    schema_probe/models.py 136、156、210、237、294、300     观测结构及校验
+    schema_probe/runner.py 29、47、132、239、270、347     引擎、锁、快照、复用及新路径绑定
+    schema_probe/source.py 45、62、68、83、100、121     首尾、内容身份和 CSV 方言
+    schema_probe/export_xlsx.py 84、112、122     描述回填
+
+  行为证据
+    https://github.com/1063451124/DatasetPipeline/tree/710c41db96360546db9d98511075026c43ae894f/ingestion/data_ingestion
+    review.py 26、139、185     空值、映射和索引
+    source.py 163、177、204、426、439     CSV readline、cookie 和原随机主键
+    ingest.py 43、171、204、647、844、860、895、944、1220、1384     补写范围、统计、限额及重试
+    notebook.py 432、545、644、667     限额、运行面板与进程
+    1.3.9.post1 独立交付中的 source.py 25、35、237、245、273、320、332、464     ISO 输入、纳秒和 UTC 毫秒
+
+  核心外部契约    用于界定设计，未替代 v2 的待实施验证
+    Python CSV 与文本位置       https://docs.python.org/3.10/library/csv.html
+                              https://docs.python.org/3.10/library/io.html#io.TextIOWrapper.tell
+    Arrow 分批和行组            https://arrow.apache.org/docs/python/generated/pyarrow.parquet.ParquetFile.html
+    PostgreSQL 临时表          https://www.postgresql.org/docs/16/sql-createtable.html
+    事务快照与冲突              https://www.postgresql.org/docs/16/transaction-iso.html
+                              https://www.postgresql.org/docs/16/sql-insert.html
+                              https://www.postgresql.org/docs/16/queries-with.html
+    时间与间隔                  https://www.postgresql.org/docs/16/datatype-datetime.html
+    COPY 驱动                  https://www.psycopg.org/psycopg3/docs/basic/copy.html
+    MongoDB 顺序写与服务端限制  https://www.mongodb.com/docs/manual/reference/method/db.collection.insertMany/
+                              https://www.mongodb.com/docs/manual/reference/limits/
+    PyMongo 日期               https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/
+    Jupyter 控件状态            https://ipywidgets.readthedocs.io/en/latest/examples/Widget%20List.html#Password
+    子进程管道                  https://docs.python.org/3.10/library/subprocess.html
+
+
+1.2 修订记录与 G03 决策索引    2026-12-13
+
+  项目负责人与 Neon 已完成联合审阅。2026-12-12 的审阅稿在 1.2 内定向冻结。完整裁决见 PR0 冻结清单 G03。沿用 40 个编号，双库共用场景分别留证。
+
+  T1  修订采纳    8.2、9.2–9.3    MongoDB 仅在重复后分组未尝试后缀。PG 按实际插入位置分三支，仅未插入且启用检查时关联目标。M02、B02、B03。
+  T2  原文采纳    7.1、10.3–10.4    等值回查记 skipped，确认插入与目标实读分列。I02、I03。
+  T3  原文采纳    第 6 节    全部时间精度、显式日期时区转换和区间三分量规则保留。F07、F08、M01、B05。
+  T4  修订采纳    11.1–11.3    放开前端常规文本输入，后台仍用一次性 stdin 管道。E01、E02。
+  T5  修订采纳    3.2、4.2、4.4、7.1、10.2–10.5    跳过与拒收共用 Parquet 发布。负责人补充明确同键异值为质量问题，计入 outstanding。游标仅推导未结算量。I02、I03、E03、E04。
+  T6  修订采纳    7.2、11.1    MongoDB 同实例同 UUID 的已知集合免文档扫描，首次外部接入最多核查前 1,000 条。M03。
+  T7  原文采纳    1.3、PR0 G04    每批披露生产物理行数，2,500 行为核心硬上限。G04。
+
+  交接顺序    Astra 高核对 PR0 → PR1 → PR2 → PR3a MongoDB → PR3b PostgreSQL → PR4。
