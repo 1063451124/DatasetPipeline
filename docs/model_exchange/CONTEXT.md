@@ -19,7 +19,8 @@
 
 ## 2. 架构原则与高频防线
 
-- **零补丁、通用化优先**：从职责归属与单一事实源解问题。严禁入口特判、重复校验表、复制粘贴多套主流程或隐藏兼容包装；多后端差异严格收口在适配器层，遇真 Blocker 升级裁决。
+- **零补丁、通用化优先**：从职责归属与单一事实源解问题。严禁入口特判、重复校验表、复制粘贴多套主流程或隐藏兼容包装；多后端差异严格收口在适配器层，遇真 Blocker 升级裁决（跨批次契约分歧写入 `ops/collab/ESCALATE_TO_ASTRA.md` 交架构师 `Astra` 裁决）。
+- **逐行审查与反 Mock 门禁**：必审 GitHub 真实源码与完整 diff，绝不凭摘要放行；控制面与业务目标均须实库运行与回读验证，严禁内存 mock 替代；每批合入前须全量 `pytest` 0 failed / 0 skipped、源码外 `python -I` 离线 wheel 冒烟，并在当前分支通过定向 `PRx-fix` 闭环缺陷，不带病进入下一批。
 - **单向依赖与懒加载**：核心层严格无环 DAG，`ingestion/models.py` 仅用标准库；`schema_probe` / `dataset_catalog` 不反向依赖 `ingestion`；UI 只调 `IngestionService`；`pymongo` / `psycopg` / `pyarrow` / `rdkit` / `ipywidgets` 按需延迟导入。
 - **不预去重、不改计数**：首发不做全包预去重（避免干净数据付固定开销且吞掉冲突与位置）；同键等值记 `skipped`（不进 `outstanding`），开启检查时同键异值记 `rejected/conflict` 并进 `outstanding`，关闭检查时记 `DUPLICATE_UNCHECKED` 单列 `unchecked_skipped`（后续核查不改原运行统计）。
 - **四表与单向追溯**：统一 `metadata` 四表（`source_datasets`、`probe_observations`、`ingestion_plans`、`ingestion_runs`）。业务表仅追加 `_id` 和 `run_id`，经 `run_id → plan_id → observation_id → source_id` 追溯；业务字段 `plan_id` 合法可写（Δ3）。

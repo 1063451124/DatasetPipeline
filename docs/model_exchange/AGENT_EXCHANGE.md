@@ -5,13 +5,14 @@
 ## 2026-12-14 · 当前交接（Astra高 → 6.1 Terra / Neon → Antigravity）
 
 - **当前协作分工（PR 内直接互动）**
-  - **项目负责人**：定业务诉求、处理架构硬阻断（Blocker）裁决、负责最终合入 `main`。
-  - **Antigravity（接替 Neon）**：需求收口、项目管控、架构把关与 PR 评审放行。
-  - **Astra**：技术担纲，负责根据收口需求出技术设计。
+  - **项目负责人（Kevin）**：定业务诉求、处理架构硬阻断（Blocker）裁决、负责最终合入 `main`。
+  - **Antigravity（接替 Neon）**：需求收口、项目管控、逐行源码与实库证据审查、批次门禁与放行；跨批次架构分歧写入 `ops/collab/ESCALATE_TO_ASTRA.md` 升级裁决。
+  - **Astra**：架构师 / 技术担纲，负责技术设计与跨批次契约裁决。
   - **6.1 Terra（接替 Astra高，运行于 Codex CLI）**：代码实现、实库验证、历史黑盒对拍、离线 wheel 打包与提 PR。
-- **架构红线（最高优先级）**　严禁出于需求做补丁式妥协；必须优先做通用化抽象设计（多后端差异严格收口在适配器层，公共链路零特判）。仅遇到客观不可调和的真 Blocker 时停下，提交 Antigravity 与项目负责人裁决。
+- **架构与审查红线（最高优先级）**　严禁出于需求做补丁式妥协；必须优先做通用化抽象设计（多后端差异严格收口在适配器层，公共链路零特判）。仅遇到客观不可调和的真 Blocker 时停下升级裁决。审查坚持**必审真实源码、实库真跑反 Mock、全量 0 failed / 0 skipped、源码外离线 wheel 冒烟**。
 - **当前任务**　完成 `Astra高 → 6.1 Terra` 只读接手核对。尚未收到启动 PR3b 编码的明确放行指令；若后续收到明确任务，按获准范围执行。
-- **现场基线**　`main` 已合入 [#11](https://github.com/1063451124/DatasetPipeline/pull/11)（PR3a MongoDB 实库代码）、[#12](https://github.com/1063451124/DatasetPipeline/pull/12)（PR3a 244 项全量与离线 wheel 归档）及 [#13](https://github.com/1063451124/DatasetPipeline/pull/13)（交接区建立）。本次整理已精简多余历史日志并更新角色交接。
+- **现场基线**　`main` 已合入 [#11](https://github.com/1063451124/DatasetPipeline/pull/11)（PR3a MongoDB 实库代码）、[#12](https://github.com/1063451124/DatasetPipeline/pull/12)（PR3a 244 项全量与离线 wheel 归档，已补齐 Neon 此前要求的实库证据）及 [#13](https://github.com/1063451124/DatasetPipeline/pull/13)（交接区建立）。Neon → Antigravity 与 Astra高 → 6.1 Terra 双向交接口径已合并归档。
+- **PR3a 非阻断遗留（留待 PR4）**　`ingestion/targets/mongo_write.py` 对 MongoDB `121` 校验拒收当前仅记 `"MONGO_121"`，PR4 时顺手透传 `errInfo`/`errmsg` 详情至 `rejects.parquet` 的 `reason` 字段以便定位违规字段。
 - **未决范围**　I01–I05 的 PostgreSQL 侧、B01–B05（PR3b），以及 E01–E05（PR4）。尚未实现 PostgreSQL 业务适配器；当前仅 MongoDB 可由独立 worker 实写（PostgreSQL 已作为控制库实测）。
 - **停步点**　完成接手核对后停步等待明确任务指令。后续每个批次提 PR 后停步待审，无默认合入、跨批或修改生产环境授权。
 
