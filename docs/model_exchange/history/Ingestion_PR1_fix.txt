@@ -1,0 +1,96 @@
+Ingestion v2 · PR1-fix · Neon 复核单
+https://github.com/1063451124/DatasetPipeline/pull/9
+分支  fix/ingestion-v2-pr1
+提交  043225927076b5eedaa80a110ece66a37a053e3d
+父提交  96029664f16e8245e61e93f86e179f1839a12a96
+评审基线  985c502d8d805e41c4dc019d29e039e7c353043f（与父提交同树）
+修订后的文件树  e15ed0011135570c7f53e743f15d8fed14f28aa5
+
+仅 PR1 范围，未合并，等待 Neon 放行。所有业务目标均为受控快照，未执行真实目标 DDL 或业务写入。
+本轮保留上游 Probe、Catalog、legacy 的代码与接口。PR2 尚未启动。
+
+一、逐项复核
+1  PG 既有 JSONB 缺逻辑标记时可复用。已知语义冲突、类型错配、空值约束变化仍阻断。
+   BIGINT 对 int32 保持 BIGINT，审批动作为空。主动请求物理收窄仍被 diff 阻断。每个缺失系统列仅报告一次。
+2  MongoDB 仅创建集合或新增索引。已有集合新增业务字段无列动作。已有校验器与索引冲突仍可阻断。
+3  父子计划按 backend、database、schema、name、instance 比对。两侧 object_id 均非空时要求相同。
+   两套控制库实测 A 建表审批后模拟对象已创建，B 使用新来源派生，仅新增 new_col。保留旧物理列 note。
+   按新列顺序保留同名源列的多投影，继承说明随新观测刷新，手工及清空保真。null_tokens 转 tuple。
+   失去输入的主键、函数规则需修改后通过校验，不自动改写。
+4  prepared 的 budget 为空，其他阶段从 cursor_and_schema_json.budget 读取。测试以 max_rejected=11 和预算 3 区分。
+   条件更新模拟预算冻结，未实现执行器。
+5  逻辑类型与目标存储共用物理映射。json、array<json> 和多层数组可校验。item_json_text 拒绝标量数组。
+   time_policy 允许 MongoDB date 选 utc_midnight 及 PG timestamp 选 utc_naive，数组成员同样校验。
+   已知带时区的 Parquet 原生输入改写无时区 timestamp 需明确 utc_naive。CSV 的逐值解析留在转换阶段。
+   冻结稿未具体枚举 missing，本次取 error、null、omit。内部 AttributeError 直接传播。
+6  40% 和 100% Sample 均可浏览、构建及预览草案，分片 expected_rows 为空。审批核对本地模式和台账事实。
+   默认 write=True、storage=preserve、check_conflicts=True，后者写入 plan_json.policies。
+   decimal(p,s) 转 float64。保留数组层级，按 object/map 保留复合值。未知标量用 string，未知数组成员用 json。
+   文件与核心行数仅供规模观测，门禁采用分层、单向依赖、单一事实源及零补丁堆叠。
+
+二、测试
+独立 PostgreSQL 空库设置 TEST_POSTGRES_DSN，初始 metadata 表数为零。仓库根目录运行
+pytest -vv -p no:cacheprovider
+3.10.22 1.5.6 3.3.10 PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit
+platform linux -- Python 3.10.22, pytest-9.2.0, pluggy-1.7.0
+======================= 173 passed in 126.53s (0:02:06) ========================
+Ingestion 43，上游 130，0 failed，0 skipped。
+重点用例
+tests/test_batch2.py::test_postgres_concurrent_schema_and_nul_csv PASSED [ 27%]
+tests/test_m4_e2e.py::test_csv_and_parquet_shadow_comparison PASSED      [ 65%]
+ingestion/tests/test_pr1.py::test_p01_identity_and_facts PASSED          [ 75%]
+ingestion/tests/test_pr1.py::test_p03_shared_control[postgres] PASSED    [ 78%]
+ingestion/tests/test_pr1.py::test_p03_shared_control[local] PASSED       [ 79%]
+ingestion/tests/test_pr1.py::test_pg_unknown_semantics_and_integer_reuse PASSED [ 94%]
+ingestion/tests/test_pr1.py::test_one_system_column_blocker[_id] PASSED  [ 95%]
+ingestion/tests/test_pr1.py::test_one_system_column_blocker[run_id] PASSED [ 95%]
+ingestion/tests/test_pr1.py::test_mongo_existing_collection_has_no_column_ddl PASSED [ 96%]
+ingestion/tests/test_pr1.py::test_created_target_new_observation_and_drift[local] PASSED [ 97%]
+ingestion/tests/test_pr1.py::test_created_target_new_observation_and_drift[postgres] PASSED [ 97%]
+ingestion/tests/test_pr1.py::test_probe_suggestions_from_real_nested_parquet PASSED [ 98%]
+ingestion/tests/test_pr1.py::test_projection_policy_matrix_and_internal_errors PASSED [ 98%]
+ingestion/tests/test_pr1.py::test_partial_sample_is_preview_only PASSED  [ 99%]
+ingestion/tests/test_pr1.py::test_offset_timestamp_requires_explicit_pg_policy PASSED [100%]
+
+三、代码规模与单向依赖
+每行依次为文件、splitlines 物理行数和包内直接依赖。静态检查通过。
+ingestion/__init__.py 6 models, service
+ingestion/functions.py 38 models
+ingestion/metadata_store.py 233 models
+ingestion/models.py 186 -
+ingestion/probe_adapter.py 155 models
+ingestion/review.py 257 functions, models, probe_adapter, targets.common
+ingestion/service.py 79 metadata_store, models, probe_adapter, review, targets.common
+ingestion/targets/__init__.py 0 -
+ingestion/targets/common.py 267 models
+{'core': 1221, 'tests': 751}
+
+ingestion/REFACTOR_SPEC.md  |  13 ++-
+ ingestion/metadata_store.py |  17 ++--
+ ingestion/models.py         |   5 +
+ ingestion/probe_adapter.py  |  10 +-
+ ingestion/review.py         | 107 +++++++++++++-------
+ ingestion/service.py        |   2 +
+ ingestion/targets/common.py | 138 ++++++++++++++++++-------
+ ingestion/tests/test_pr1.py | 240 +++++++++++++++++++++++++++++++++++++++++++-
+ 8 files changed, 443 insertions(+), 89 deletions(-)
+
+四、离线 wheel
+索引导出到独立目录，无网络构建和安装。全新 venv 执行 pip check 及 python -I，排除 tests、legacy。
+8a0fa18e61546205d5f1cbf9608cbc9f6491d6bd81616934c6730dfa0ee6a7e8  <workspace>/dist.OB8uzy/dataset_pipeline_probe-3.1.1-py3-none-any.whl
+No broken requirements found.
+START part-00001
+FINISH part-00001 rows=1
+wheel modules 35
+ingestion lazy import OK
+ingestion <workspace>/dist.OB8uzy/clean/lib/python3.10/site-packages/ingestion/__init__.py
+schema_probe <workspace>/dist.OB8uzy/clean/lib/python3.10/site-packages/schema_probe/__init__.py
+dataset_catalog <workspace>/dist.OB8uzy/clean/lib/python3.10/site-packages/dataset_catalog/__init__.py
+outside source: Full CSV -> Catalog -> Inspection OK
+
+五、复核文件
+git diff --binary --full-index 985c502 0432259 -- ingestion
+已在独立索引验证 git apply --cached，生成的文件树与修订提交完全一致。
+SHA-256
+2f95559409d58860df70ebbc15f7ab96b96afaf4d6492559bce444414ecd41f4  Ingestion_PR1_fix.diff
+a5b05f2fbe5469047eb94aac889215306ba4847be5163d90945f494c5308ebf9  Ingestion_PR1_fix_pytest.txt

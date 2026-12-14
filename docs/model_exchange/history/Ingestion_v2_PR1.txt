@@ -1,0 +1,403 @@
+DatasetPipeline    Ingestion v2    PR0 现场记录与 PR1 交付    2026-12-13
+评审对象    Neon    ｜    冻结版 1.2    ｜    自验完成，尚未合并
+https://github.com/1063451124/DatasetPipeline/pull/8
+
+全仓 163 passed，0 failed，0 skipped。P01–P06 共 33 项。控制面两后端均实跑。
+本批截止创建 prepared 运行。只读目标通过受控快照测试，未执行生产业务 DDL、业务写入或 PR2 编码。
+预算需关注。核心余量 1,392 行，比余下职责的初始估算少 29 行，尚未计后续服务签名增加。
+
+1    PR0 现场基线
+
+G01   项目边界、现场 Git 与原条款替换
+起始工作目录 <workspace> 只有上传材料，直接执行 git status 和 git rev-parse HEAD 均报非 Git 仓库。未发现可接续的未提交工作树。未据此假定用户其他机器没有修改。
+GitHub 的 main 和现场只读副本逐树核对。使用 GitHub 签名提交原文和副本建立同一 commit 的本地浅工作树，未编造基线提交。
+工作树 <workspace>/DatasetPipeline
+初始分支 main   git rev-parse HEAD = 4ecee4daa85eeabc1ace99eda32726d34fd7a71e
+git write-tree = 06cc62342319431e052965054c0b3993a015e2fc，与远端树一致。
+git rev-list --left-right --count 4ecee4daa85eeabc1ace99eda32726d34fd7a71e...HEAD = 0  0
+git status --porcelain 为空。远端已有 refactor/ingestion-v2 为 2be75bee804dc29a634f0f64ae74b7c56e117dca，较 main 落后 15、独有 0，未覆盖。
+交付分支 refactor/ingestion-v2-pr1
+PR0  7940d168d8c2ad4586c531fb43f08c10ed1a4258
+PR1  16e9d9ca4c72b7b9eda1ad573b887020cbb22302
+交付树 cfe91030f94703b458f86614873673c3f9f97dde，与 GitHub 创建的 tree SHA 一致。相对基线仅新增两次提交，工作区干净，git diff --check main..HEAD 无输出。
+上游仍为 schema_probe 3.1.1、ENGINE_VERSION 3.1.0、Full v5 和 Catalog 七方法。源码及上游测试未改。
+保留原输入与业务输出对拍、函数位置绑定、审批先落库再导出和失败重试等有效语义。旧模型、confirm_plan、独立计划表和模拟报告测试通过 main 可查。没有将旧入口或历史包带入 v2。
+
+ingestion/REFACTOR_SPEC.md 的 冲突替换表
+
+| 原条款 | 1.2 替代项 | 影响文件及批次 |
+|---|---|---|
+| 阶段 1 直接 confirm_plan，先导出，旧规则兼容 | Full v5 按观测和内容核对，说明三态，显式分片绑定。check_target 只读，一次 approve_plan 冻结规则、函数及动作，按请求幂等。先存库再原子导出。存量适配在外部完成 | probe_adapter、models、review、functions、service · PR1 |
+| 三种业务目标，dlt 推断建表 | 仅 MongoDB、PostgreSQL。DuckDB 只服务探查和控制面。审批仅允许新建、加可空列、PG 同符号整数拓宽及普通索引。缺系统列、未知或破坏性动作整份阻断。启动复核并自动应用。外部集合按 T6 先限 1000 条再投影检查 | targets/common · PR1，mongo、postgres · PR3a、3b |
+| 单一字段投影、自动 UUID、保留 plan_id | 路径按段，可多投影，仅顶层 _id 与 run_id 保留。业务 plan_id 可写。source、smiles、generated-v1 按运行及位置 UUID5、python 四主键。preserve 或 item_json_text 两种嵌套存法 | models、review · PR1，transform、nested · PR2 |
+| 阶段 2 仅新增衍生校验、按偏移读 | 所有写入值按批准规则校验。连续裁列、包不跨片，CSV 逻辑记录和文本 cookie、Parquet 行组及批切片。位置从 1 起。Mongo UTC 毫秒和 PG 五时间类型按 T3，时刻向下取整、时长向零 | readers、transform、temporal · PR2 |
+| 阶段 3 全包反查，dlt 状态，技术双列和旧写入归属 | PyMongo 有序直写，首个确认重复后仅处理后缀。PG 会话 TEMP TABLE、COPY、集合投影和有条件回查按 T1。无全包预去重、逐行 SQL 或二分隔离。回查等值 skipped，仅真实结果仍未知才 needs_review | targets、pipeline · PR3a、3b |
+| 运行期默认关闭冲突检查，比较部分字段 | Plan 默认 check_conflicts=True。全部批准业务值比较，同键异值 rejected/conflict 并进入 outstanding。关闭时跳过单列未核对，复核查实异值仍待处理。等值排除，按位置核减，写入结果只计一次 | review · PR1，pipeline、rejects · PR3a 至 PR4 |
+| 阶段 4 独立三表，库内拒收 | 统一 metadata 四表，Catalog 先建来源和观测，追加不可变计划及七状态运行。运行仅 options_json、cursor_and_schema_json、pending_json、stats_and_error_json 四个结构列。run_id 经计划、观测追溯来源。拒收和跳过共用分片及发布水位，按需生成 rejects.parquet 和 skipped.parquet，定点补写按 T5 | metadata_store · PR1，rejects · PR3a 至 PR4 |
+| 阶段 5 同步 execute_run、回调和旧查询 | IngestionService 为唯一入口。独立任务，单包未决，revision 和 owner_id 条件推进。直接连接或别名，命令行仅运行和请求标识，凭据经 stdin 一次传入，禁止持久化 | service · PR1，_worker、ui_notebook · 后续批次 |
+| 旧依赖链、1000–1500 行、按五阶段交付 | 服务调用评审和控制库，评审调用 Probe 适配、函数与目标协议，底层值对象只用标准库。上游不反向依赖。核心预算 2200–2500，硬上限 2500，单文件 250，按 splitlines 含注释和空行。测试和 ui_notebook.py 单列豁免 | ingestion 全包、pyproject.toml |
+
+G02    两套隔离黑盒
+W=<workspace>
+旧版 1.3.9 位于 $W/contrast/139/data_ingestion。按 710c41db96360546db9d98511075026c43ae894f 的 ingestion/data_ingestion/ 获取 11 个 .py，每个 git hash-object 与该提交一致。
+日期增量 1.3.9.post1 位于 $W/contrast/post1/data_ingestion。11 个模块逐字节比对 install_data_ingestion_v139_datetime_COMPLETE_COPY_PASTE.txt 内嵌 ZIP。脚本 SHA-256 为 33a6139bca5390aeea4365e367274a77cde77259810a8d2b71271e1172b9a0ff。仅其 MongoDB datetime 作为日期参照。
+共同输入 $W/contrast/cases。旧版仅在单独子进程的 cwd 和局部 PYTHONPATH 中可见。使用 CPython 3.10.22、DuckDB 1.5.6 和可用的 PyArrow 25.0.1。历史驱动目录含 PyMongo 4.18.3 和 psycopg2-binary 2.9.13，未进入新工程依赖。运行方式如下。
+
+  W=<workspace>
+  for d in 139 post1; do
+    (cd "$W/contrast/$d" && PYTHONPATH="$W/aux/linkage/drivers" "$W/aux/compat310/env310/bin/python" -m data_ingestion inspect "$W/contrast/report.json" --draft-only)
+  done
+
+已实跑 --help 及上述 inspect。两套 CLI 独立读取相同双片共 6 行的观测 d10bb4a0-6cf5-4170-aeb1-b17657802588，草案输出均为 5ca734c37297125d9dce4b10e931c73c60d6e13b7e8f94f14a925ddec6725f1a。路径只用于定位本次工作现场，证据包另附样本和两份 CLI 输出，可解包重建输入。历史代码不在交付包。
+
+共同合成输入与映射约定
+ A  part0.csv、part1.csv 顺序固定，每片 3 行，BOM、跨行、前导零。主键 source(id) 原文，amount 到 properties.mw 浮点向零截 2 位，groups 和 objects 保留列表。旧规则和结果见 cases/csv-139-transform.json。
+ B  nested.parquet，6 行。对象、数组、MAP 和空元素。MAP 保留键值对，未经批准不转字典。
+ C  deep.csv 和 deep.parquet 独立各 3 行。按各自预期文件核对，区分空对象、缺键和显式 null。深层数组保序。
+ D  bom0.csv、bom1.csv 顺序固定，每片 3 行。含 BOM、跨行、纯空行、前导零、反斜杠 N、SMILES、时区偏移及负纳秒文本。以 id 字符串为源键，保留 note，when 比较 UTC 时刻。
+ E  ns.parquet 含 3 个行组、字面点号列 a.b、嵌套列表、UTC 纳秒 -1/null/1。时间按 T3 分别量化。D、E 为本次新增测试输入。
+ 下列 SHA-256 在证据包内可按路径复验。
+b2f266c2a1687485bb6e49763fab4180f01f9cbeef7aa85509651e1284196b17  cases/bom0.csv
+a63ba8b9edf748a25eaa29f6c5603a0e5934c333892957cc09dc8d96d8246ca8  cases/bom1.csv
+f5ff713e74723f5993af906e2ff6636c33fae49596fa2e671142c4f859bca847  cases/ns.parquet
+b35f32cea9feac0a38d533c1b3f6ee79c360ed3e94dbae0761235e525390e53a  cases/part0.csv
+262c39dc492ebe198af75200a81438b32beb3d947cd8a943e2bb442ccf537f84  cases/part1.csv
+6f58366202db4938255d82bef1610ff20e31fd8123d29dc4473cf611c6ff36f5  cases/nested.parquet
+51bb5dc0b9750aeab0b23167c0a1855d70e0a9a8aca46293413459a15f9f728e  cases/deep.csv
+9284f0fb7c4428b8d6a41b2ff35fae46987cf1d3ef1e2b941d6a073fb247af30  cases/deep.parquet
+
+对拍基准与未执行边界
+ 每轮独立空目标，原版按要求预建，目标字段相同，先预览、首写 2 行、续作、重复、冲突与非法值、选择补写、最后对账。固定四组主键为 source(id)、smiles(smiles)、generated 和 python(identity(id))。源位置按分片及从 1 起的逻辑行配对，动态键按位置核对，按键从实际目标读取全部批准业务字段和类型。排除系统时间和随机标识字面量，保留引用关系。
+ Δ1 验 UUID5 重放。Δ2 验批准后建对象及受限演进。Δ3 只保留系统 run_id，业务 plan_id 可写。Δ4 验回执与读回计数。Δ5 复杂结构、post1 日期和全投影比较分别断言。
+ 7 行冻结向量正常 7/3/2/2，次包丢回执读回等值 7/2/3/2。两者均为 A、B、C，未结算 0，outstanding=2。仅未知写入结果为 read=2、pending=5。以上为后续批次的期望值，未作为本批写入测试结果。
+
+G03    引用 2026-12-13 联合冻结清单第 3 节。T1、T4、T5、T6 修订采纳，T2、T3、T7 原文采纳。同键异值算一次 rejected/conflict 并进入 outstanding，已核实等值排除，未核对跳过单列。原 40 个编号未变。
+G04    CPython 3.10.22 / DuckDB 1.5.6 / PostgreSQL 16.2 / psycopg 3.3.10。Linux x86_64，pytest 9.2.0，临时 PostgreSQL 测试库初始 metadata 表数 0。旧核心 486 行，旧测试 283 行。版本、预算和离线实测见第 3、4 节。
+
+2    PR1 改动和公开签名
+
+M	README.md
+M	ingestion/REFACTOR_SPEC.md
+A	ingestion/__init__.py
+M	ingestion/functions.py
+M	ingestion/metadata_store.py
+M	ingestion/models.py
+A	ingestion/probe_adapter.py
+M	ingestion/review.py
+A	ingestion/service.py
+A	ingestion/targets/__init__.py
+A	ingestion/targets/common.py
+D	ingestion/tests/test_metadata_store.py
+D	ingestion/tests/test_phase1.py
+A	ingestion/tests/test_pr1.py
+M	pyproject.toml
+
+M 为重写或修改，A 为新增，D 为移除。README 仅同步 DuckDB 区间及 Notebook 可选安装。打包保留发行名 dataset-pipeline-probe 3.1.1，requires-python >=3.10,<3.11，duckdb>=1.5,<1.6。可选组 notebook、parquet、mongo、molecules。版本检查只看解释器实现和主次版本。
+入口从 IngestionService 调用评审、Probe 适配与控制库。评审调用纯目标差异、受信函数和来源复核，存储由服务注入。Probe 适配只调用上游公开方法。模型仅标准库。新代码无历史导入，未新增读取器、转换器、UI、worker 或真实目标驱动实现。
+以下为 AST 依赖方向检查、splitlines 及 inspect.signature 实测。每行末尾列出包内直接导入。
+
+ingestion/__init__.py 6 models, service
+ingestion/functions.py 38 models
+ingestion/metadata_store.py 230 models
+ingestion/models.py 181 -
+ingestion/probe_adapter.py 155 models
+ingestion/review.py 222 functions, models, probe_adapter, targets.common
+ingestion/service.py 77 metadata_store, models, probe_adapter, review, targets.common
+ingestion/targets/__init__.py 0 -
+ingestion/targets/common.py 199 models
+{'core': 1108, 'tests': 517} 1392
+IngestionService (*, control: ingestion.models.Control, work_root: pathlib.Path, profiles_path: pathlib.Path | None = None)
+inspect_probe (self, report_path, *, input_binding=None, overrides=None) -> ingestion.models.Inspection
+inspect_observation (self, observation_id, *, input_binding=None, overrides=None) -> ingestion.models.Inspection
+build_draft (self, inspection: ingestion.models.Inspection, target: ingestion.models.Target, *, based_on_plan_id=None) -> ingestion.models.PlanDraft
+validate_draft (self, draft: ingestion.models.PlanDraft, *, python_file=None) -> ingestion.models.Validation
+check_target (self, draft: ingestion.models.PlanDraft, *, connection: ingestion.models.Connection) -> ingestion.models.TargetReview
+approve_plan (self, draft: ingestion.models.PlanDraft, *, connection: ingestion.models.Connection, review_id, reviewer, request_id, python_file=None, plan_path=None) -> ingestion.models.Plan
+get_plan (self, plan_id) -> ingestion.models.Plan
+export_plan (self, plan_id, path) -> pathlib.Path
+create_run (self, plan_id, *, request_id, options=None) -> ingestion.models.RunSummary
+get_run (self, run_id) -> ingestion.models.RunSummary
+list_runs (self, *, source_id=None, status=None, offset=0, limit=100) -> ingestion.models.Page
+
+3    G04 行数预算
+
+物理行含空行、注释、SQL。旧四个文件依次为 models 151、functions 40、review 230、metadata_store 65。
+职责组                                  初始规划    旧现场    本次净变动    当前    单文件最大
+模型、Probe 适配、评审、函数                410       421       +175         596       222
+控制面与服务入口（含包入口）                320        65       +248         313       230
+目标公共规则与 MongoDB（仅公共部分）        270         0       +199         199       199
+读取、转换、嵌套与时间                      530         0          0           0         0
+PG 业务目录、DDL、COPY 与投影               320         0          0           0         0
+进程、结算、恢复、隔离和补写                 500         0          0           0         0
+核心合计                                   2350       486       +622        1108       230
+测试单列                                     —        283       +234         517       517
+UI 单列                                      —          0          0           0         0
+
+每个生产文件均 ≤250。2500 − 1108 = 1392。模型组比初始规划多 186，主要来自来源复核、可编辑规则与不可变对象分离、函数和差异校验。若控制面保持 313 行且其余照初始规划，余下 530 + (270 − 199) + 320 + 500 = 1421，预计超 29 行。未来公开入口扩充还会增加压力。请 Neon 复核预算。建议优先归并重复的校验与序列化、缩小服务转发重复量，不删边界检查、不把逻辑移出包。未按估算预扣后续代码。
+
+4    实测与证据
+
+P01   通过    2 项。真实双片 Full、同名异观测、100% Sample 拒绝、事实变异拦截、按 ID 重开、Excel 三态及派生刷新。
+P02   通过    3 项。真实 Parquet 搬移复用、局部覆盖、错片与重复路径、摘要前缀、唯一快照免全哈希、歧义和 mtime 变化全哈希。
+P03   通过    3 项。统一 DuckDB 和真实 PostgreSQL 各跑同套控制面测试，另测版本和脱敏。并发建表、四表、NUL/保留键、并发审批、请求冲突、CAS。
+P04   通过    4 项。普通 plan_id、多路径、父子/大小写/截断冲突、四类键、审批幂等、跨进程重开、落库及导出故障。
+P05   通过    12 项。10 组混合阻断、受控快照重读与漂移、两目标建对象与整数拓宽。审批零业务 DDL。
+P06   通过    9 项。8 组位置签名及派生草案，包含本地改动、参数顺序、手工描述、删源文件后冻结函数重开。
+
+P03 两端执行同一参数化用例，4 个短连接并发初始化、同请求并发保存计划、多个数据集追加、四张表及运行行四个 JSON 列核验、owner_id 错误拒绝和同 revision 竞争仅一方成功。数据库仅作控制面。P05 用仅具 inspect 方法的受控测试替身，阻断时 ordered_actions 为空。缺真实适配器默认抛出 NotImplementedError。验证范围为差异预览与审批，未做记录级预览或执行业务 DDL。
+按同一提交另生成真实审计样本，以下编号取自证据包 logs/examples.txt。样本来源为双分片合成数据，连接值不进入 Plan。导出 JSON 取 plan_json 属性按 UTF-8、排序键、无多余空格规范化后可复算摘要。
+
+START part-00001
+FINISH part-00001 rows=2
+START part-00002
+FINISH part-00002 rows=2
+START part-00001
+FINISH part-00001 rows=3
+START part-00002
+FINISH part-00002 rows=3
+START part-00001
+FINISH part-00001 rows=3
+START part-00001
+FINISH part-00001 rows=6
+START part-00001
+FINISH part-00001 rows=3
+START part-00001
+FINISH part-00001 rows=3
+P01 a9acfa9c-d686-4223-baa4-936f0aa1b257 95ef6743-b8b5-4329-ac4a-ad2066c3cef5
+P04 a75bcad67fa240af82a9b680df83e6da 6a09cfbbb3fedddca7110733c6c8244f05aa10183ac6ed3fdaeb30bbc8303281
+P05 51671ab79f684b58008c9f78df6df5839c22834a55dc4b00426d8b7cf82ed188 ('CREATE TABLE "sample"."t""1" ("_id" TEXT PRIMARY KEY, "run_id" TEXT NOT NULL, "plan_id" INTEGER, "extra" TEXT)',)
+P06 sample
+P05 blocked ('Missing or nullable system column _id', 'Required addition _id') []
+P01 [('id', 'inherit', '编号'), ('value', 'manual', '人工'), ('note', 'clear', None)]
+P02 [('part-00001', '91067c978a12e3af4ebbfa4c0186989b291ebca55c2139d45067a8ba3b1ec179'), ('part-00002', '447d7cad79d5c245579b2a45417350e5b61de8f94f67482e10312fbfe3142f48')]
+P03 RunSummary(run_id='16f55f5fa7814f41a02b18fe4311421c', plan_id='a75bcad67fa240af82a9b680df83e6da', revision=0, status=<Status.PREPARED: 'prepared'>, reason_code='NEW', phase='prepared', read=0, inserted=0, skipped=0, rejected=0, unsettled=4, outstanding=0, unchecked_skipped=0, budget=None, retry_at=None)
+G02 Full + inspect ['bom0.csv', 'bom1.csv'] [3, 3] 92e73257-5e2d-499b-b050-f5680d751f52
+G02 Full + inspect ['ns.parquet'] [3] 4b4556a3-4dbc-4eb9-8034-fdf1c3715793
+G02 Full + inspect ['nested.parquet'] [6] 90241bf5-36bc-4ef2-af9f-b26e63d91da1
+G02 Full + inspect ['deep.csv'] [3] bc175437-680a-4786-b286-24a385637ae3
+G02 Full + inspect ['deep.parquet'] [3] 4f37d4ce-cf65-425d-88e2-d3ee24caae6f
+
+基线命令    python -m pytest -q -p no:cacheprovider
+........................................................................ [ 45%]
+........................................................................ [ 91%]
+.............                                                            [100%]
+157 passed in 149.57s (0:02:29)
+
+最终命令    pytest -vv -p no:cacheprovider
+同一进程环境启动 PostgreSQL 16.2 临时独立实例，initdb 使用 UTF8、locale C、SCRAM。仅监听本机随机 TCP 端口。设置 TEST_POSTGRES_DSN 指向测试库，口令由环境注入。清除 PYTHONPATH 与 SCHEMA_PROBE_V2_PATH，从仓库根目录直接运行裸 pytest。上游 CSV/Parquet 影子测试和真实 PG 测试均在完整日志内。
+基线 157 = 130 条上游 + 27 条旧 Ingestion。最终 163 = 130 条上游 + 33 条 PR1。旧接口删除后，改用真实探查、非法规则、参数位置、审批并发和落库/导出故障等业务断言，无旧 API 兼容测试。
+过程记录    初次 Unix socket 因环境限制启动失败，初跑 156 通过、1 失败，切换到独立本机 TCP 实例后重跑基线全部通过。P02 首轮生成 Sample 时重写 Full 输入导致 mtime 变化，修正为直接复用原路径，并独立覆盖 mtime 变化，未放宽判定。
+
+离线构建与安装    以提交对应的完整 index 导出到临时目录，PIP_NO_INDEX=1，使用已安装的构建工具。
+  python -m build --wheel --no-isolation --outdir "$build" "$build/src"
+  python -m venv "$build/clean"
+  cd "$build/outside"
+  "$build/clean/bin/python" -m pip install --no-index --find-links="$W/aux/compat310/wheelhouse" "$build"/*.whl
+  "$build/clean/bin/python" -m pip check
+  "$build/clean/bin/python" -I -c 'import ingestion, schema_probe, dataset_catalog'
+实际冒烟另核对包路径、线程、导入的驱动、wheel 内容和 Full CSV 来源重开。控制库由本次测试新建，未触碰生产环境。
+ef57eab314390696137ded0cd13bc402cf8e161121bde2c2c569a6dd540a42bf  <workspace>/dist.35pt16/dataset_pipeline_probe-3.1.1-py3-none-any.whl
+No broken requirements found.
+START part-00001
+FINISH part-00001 rows=1
+wheel modules 35
+ingestion lazy import OK
+ingestion <workspace>/dist.35pt16/clean/lib/python3.10/site-packages/ingestion/__init__.py
+schema_probe <workspace>/dist.35pt16/clean/lib/python3.10/site-packages/schema_probe/__init__.py
+dataset_catalog <workspace>/dist.35pt16/clean/lib/python3.10/site-packages/dataset_catalog/__init__.py
+outside source: Full CSV -> Catalog -> Inspection OK
+
+干净安装环境依赖
+duckdb==1.5.6
+et_xmlfile==2.0.0
+filelock==4.1.0
+openpyxl==3.1.5
+psycopg==3.3.10
+psycopg-binary==3.3.10
+pytz==2026.6
+typing_extensions==4.16.0
+wheelhouse 全量可用候选摘要另见 logs/wheelhouse.sha256，已安装集合仅以上述锁清单为准。没有安装本批不需要的可选驱动。构建产物为评审验证用，未上传发行仓库。
+
+5    供 Neon 复核
+
+① 指引 3.1 规定 PlanDraft 可编辑。实现中它是唯一可编辑的会话草案，写入决定默认均为 False，主键需显式选择。说明模式为 inherit、manual、clear。Plan 以不可变规范化 JSON 字符串冻结，读取 payload 返回独立副本。采用 format_version = plan_version = 2。审批函数按受信本地源码执行，未提供沙箱或通用源码密钥扫描。
+② 采用本次指令对 100% Sample 直接拒绝。未登记的合格 Full 可在有原始文件时查看，审批须回核指定控制库。当前输入绑定只携带路径，快照未命中时完整重算，不把新路径上传来的任意摘要直接视为可信凭证。期望行数核对 Full 分片统计和台账，不在 PR1 另扫 CSV 数行。记录级读取及 EOF 核对未提前实现。
+③ 目标侧仅提供 Snapshot、Column、Index、diff 与只读 inspect 协议，测试通过服务子类提供受控快照。未选择的旧列保留，显式从完整结构中移除视作删列。外部结构真实采集及 DDL 执行留待各业务目标实库批次。别名配置按 control/targets 下的名称取值。业务目标驱动、真实凭据传递、时间转换、进程与历史写入对拍未验。
+④ 发行名和版本沿用已有上游，避免把控制面改动误作 Probe 引擎升级。正式发版前应区分同名同版本 wheel。本次以 SHA-256 指定制品。预算风险详见第 3 节。
+⑤ 所有“通过”均为实施方自验。验收表只更新 G01/G02/G04 及 P01–P06，保留 G03 和后 30 项。PR #8 保持打开，等待 Neon 逐项评审。未进入 PR2。
+
+附录    全量 pytest 原始输出（前两行为测试库启动核验）
+3.10.22 1.5.6 3.3.10 PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit
+initial metadata tables: 0
+============================= test session starts ==============================
+platform linux -- Python 3.10.22, pytest-9.2.0, pluggy-1.7.0 -- <workspace>/compat310/env310/bin/python
+rootdir: <workspace>/DatasetPipeline
+configfile: pyproject.toml
+plugins: platformdirs-4.12.4
+collecting ... collected 163 items
+
+ingestion/tests/test_pr1.py::test_p01_identity_and_facts PASSED          [  0%]
+ingestion/tests/test_pr1.py::test_p01_descriptions PASSED                [  1%]
+ingestion/tests/test_pr1.py::test_p02_binding_and_snapshot PASSED        [  1%]
+ingestion/tests/test_pr1.py::test_p02_changed_mtime_and_bare_hash PASSED [  2%]
+ingestion/tests/test_pr1.py::test_p02_real_moved_cache_and_parquet PASSED [  3%]
+ingestion/tests/test_pr1.py::test_p03_shared_control[postgres] PASSED    [  3%]
+ingestion/tests/test_pr1.py::test_p03_shared_control[local] PASSED       [  4%]
+ingestion/tests/test_pr1.py::test_p04_plan_replay_paths_and_reopen PASSED [  4%]
+ingestion/tests/test_pr1.py::test_p04_export_failure PASSED              [  5%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change0] PASSED   [  6%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change1] PASSED   [  6%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change2] PASSED   [  7%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change3] PASSED   [  7%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change4] PASSED   [  8%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change5] PASSED   [  9%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change6] PASSED   [  9%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change7] PASSED   [ 10%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change8] PASSED   [ 11%]
+ingestion/tests/test_pr1.py::test_p05_block_whole_diff[change9] PASSED   [ 11%]
+ingestion/tests/test_pr1.py::test_p05_snapshot_only_and_drift PASSED     [ 12%]
+ingestion/tests/test_pr1.py::test_p05_mongo_and_widening PASSED          [ 12%]
+ingestion/tests/test_pr1.py::test_p06_bind[def f(a, /, b=1): pass-1-True] PASSED [ 13%]
+ingestion/tests/test_pr1.py::test_p06_bind[def f(*args): pass-2-True] PASSED [ 14%]
+ingestion/tests/test_pr1.py::test_p06_bind[def f(*, required): pass-1-False] PASSED [ 14%]
+ingestion/tests/test_pr1.py::test_p06_bind[def f(a, /, *, required): pass-1-False] PASSED [ 15%]
+ingestion/tests/test_pr1.py::test_p06_bind[def f(a,b): pass-1-False] PASSED [ 15%]
+ingestion/tests/test_pr1.py::test_p06_bind[def f(a): pass-2-False] PASSED [ 16%]
+ingestion/tests/test_pr1.py::test_p06_bind[f=None-1-False] PASSED        [ 17%]
+ingestion/tests/test_pr1.py::test_p06_bind[other=None-1-False] PASSED    [ 17%]
+ingestion/tests/test_pr1.py::test_p06_frozen_functions_and_revision PASSED [ 18%]
+ingestion/tests/test_pr1.py::test_p04_failure_before_export PASSED       [ 19%]
+ingestion/tests/test_pr1.py::test_p04_invalid_rules_and_all_key_modes PASSED [ 19%]
+ingestion/tests/test_pr1.py::test_p03_version_gate_and_secrets PASSED    [ 20%]
+tests/test_batch1.py::test_column_names_raw_field_and_unicode PASSED     [ 20%]
+tests/test_batch1.py::test_force_rescan_rehashes_and_validates PASSED    [ 21%]
+tests/test_batch1.py::test_rejects_orphan_run_files[part-00001.json] PASSED [ 22%]
+tests/test_batch1.py::test_rejects_orphan_run_files[probe_report.json] PASSED [ 22%]
+tests/test_batch1.py::test_checkpoint_signature_and_resume_structure PASSED [ 23%]
+tests/test_batch1.py::test_cache_recovery_is_stable_and_xlsx_refuses_source PASSED [ 23%]
+tests/test_batch1.py::test_replay_older_observation_and_empty_catalog PASSED [ 24%]
+tests/test_batch1.py::test_invalid_options_before_hashing_or_profiling PASSED [ 25%]
+tests/test_batch1.py::test_native_struct_timestamp_ns_and_serialization PASSED [ 25%]
+tests/test_batch1.py::test_array_object_conflict_threshold[79-ambiguous] PASSED [ 26%]
+tests/test_batch1.py::test_array_object_conflict_threshold[80-conflict] PASSED [ 26%]
+tests/test_batch1.py::test_array_object_conflict_threshold[81-conflict] PASSED [ 27%]
+tests/test_batch1.py::test_array_evidence_truncated_in_query PASSED      [ 28%]
+tests/test_batch1.py::test_committed_observation_lost_ack_is_idempotent PASSED [ 28%]
+tests/test_batch1.py::test_cross_partition_nanoseconds_and_struct_order PASSED [ 29%]
+tests/test_batch1.py::test_invalid_inputs_never_hash_or_create_run[bad0] PASSED [ 30%]
+tests/test_batch1.py::test_invalid_inputs_never_hash_or_create_run[bad1] PASSED [ 30%]
+tests/test_batch1.py::test_invalid_inputs_never_hash_or_create_run[bad2] PASSED [ 31%]
+tests/test_batch1.py::test_invalid_inputs_never_hash_or_create_run[bad3] PASSED [ 31%]
+tests/test_batch1.py::test_invalid_inputs_never_hash_or_create_run[bad4] PASSED [ 32%]
+tests/test_batch1.py::test_invalid_inputs_never_hash_or_create_run[bad5] PASSED [ 33%]
+tests/test_batch1.py::test_invalid_inputs_never_hash_or_create_run[bad6] PASSED [ 33%]
+tests/test_batch1.py::test_invalid_inputs_never_hash_or_create_run[bad7] PASSED [ 34%]
+tests/test_batch1.py::test_full_trusted_ids_and_partial_force_rescan PASSED [ 34%]
+tests/test_batch1.py::test_invalid_options_do_not_prepare_files PASSED   [ 35%]
+tests/test_batch1.py::test_valid_but_different_cached_report_is_restored PASSED [ 36%]
+tests/test_batch1.py::test_json_payload_has_no_tuples PASSED             [ 36%]
+tests/test_batch1.py::test_postgres_observation_lookup_contract PASSED   [ 37%]
+tests/test_batch1.py::test_duplicate_id_groups_share_replay_parameters PASSED [ 38%]
+tests/test_batch1.py::test_force_rescan_with_complete_trusted_digest_skips_hash PASSED [ 38%]
+tests/test_batch2.py::test_bad_reports_are_audited_as_json[version] PASSED [ 39%]
+tests/test_batch2.py::test_bad_reports_are_audited_as_json[excess] PASSED [ 39%]
+tests/test_batch2.py::test_bad_reports_are_audited_as_json[checks] PASSED [ 40%]
+tests/test_batch2.py::test_bad_reports_are_audited_as_json[fields] PASSED [ 41%]
+tests/test_batch2.py::test_bad_reports_are_audited_as_json[nan] PASSED   [ 41%]
+tests/test_batch2.py::test_bad_reports_are_audited_as_json[coverage] PASSED [ 42%]
+tests/test_batch2.py::test_bad_reports_are_audited_as_json[observation_id] PASSED [ 42%]
+tests/test_batch2.py::test_bad_reports_are_audited_as_json[zero_duplicates] PASSED [ 43%]
+tests/test_batch2.py::test_notebook_does_not_bind_corrupt_cached_report PASSED [ 44%]
+tests/test_batch2.py::test_postgres_codec_and_lock PASSED                [ 44%]
+tests/test_batch2.py::test_excel_strings PASSED                          [ 45%]
+tests/test_batch2.py::test_task_isolation_and_reaping PASSED             [ 46%]
+tests/test_batch2.py::test_stale_monitor_cannot_replace_current PASSED   [ 46%]
+tests/test_batch2.py::test_cli_single_selection[directory] PASSED        [ 47%]
+tests/test_batch2.py::test_cli_single_selection[glob] PASSED             [ 47%]
+tests/test_batch2.py::test_long_parquet_struct PASSED                    [ 48%]
+tests/test_batch2.py::test_postgres_concurrent_schema_and_nul_csv PASSED [ 49%]
+tests/test_batch2.py::test_notebook_success_then_failure_clears_report PASSED [ 49%]
+tests/test_batch2.py::test_monitor_streams_progress_before_completion PASSED [ 50%]
+tests/test_batch3.py::test_engine_upgrade_keeps_old_observation_without_reuse PASSED [ 50%]
+tests/test_batch3.py::test_post_scan_change_never_commits_checkpoint PASSED [ 51%]
+tests/test_batch3.py::test_recovery_path_uuid_and_symlink PASSED         [ 52%]
+tests/test_batch3.py::test_ambiguous_snapshot_forces_full_hash PASSED    [ 52%]
+tests/test_batch3.py::test_unmarked_old_jsonb_is_not_decoded PASSED      [ 53%]
+tests/test_batch3.py::test_parquet_varchar_json_types PASSED             [ 53%]
+tests/test_batch3.py::test_excel_nul_evidence_and_field_mapping PASSED   [ 54%]
+tests/test_batch3.py::test_audit_rejects_remaining_invariants[partition] PASSED [ 55%]
+tests/test_batch3.py::test_audit_rejects_remaining_invariants[examples] PASSED [ 55%]
+tests/test_batch3.py::test_audit_rejects_remaining_invariants[sample] PASSED [ 56%]
+tests/test_batch3.py::test_audit_rejects_remaining_invariants[candidate] PASSED [ 57%]
+tests/test_batch3.py::test_audit_rejects_remaining_invariants[boolean] PASSED [ 57%]
+tests/test_batch3.py::test_audit_rejects_remaining_invariants[huge] PASSED [ 58%]
+tests/test_batch3.py::test_form_change_blocks_export PASSED              [ 58%]
+tests/test_batch3.py::test_struct_and_map_do_not_fetch_native_extrema PASSED [ 59%]
+tests/test_batch3.py::test_excel_nul_in_field_name_is_reversibly_mapped PASSED [ 60%]
+tests/test_batch3.py::test_scientific_small_values_recommend_numeric_text_and_pass_audit PASSED [ 60%]
+tests/test_batch3.py::test_quoted_json_key_with_angle_bracket_passes_audit[csv] PASSED [ 61%]
+tests/test_batch3.py::test_quoted_json_key_with_angle_bracket_passes_audit[parquet] PASSED [ 61%]
+tests/test_catalog.py::test_ensure_schema_is_idempotent PASSED           [ 62%]
+tests/test_catalog.py::test_registration_returns_original_record PASSED  [ 63%]
+tests/test_catalog.py::test_snapshot_lookup_rejects_ambiguous_content PASSED [ 63%]
+tests/test_catalog.py::test_observation_params_are_isolated PASSED       [ 64%]
+tests/test_catalog.py::test_latest_observation_by_created_at PASSED      [ 65%]
+tests/test_catalog.py::test_metadata_filename_and_escaped_path PASSED    [ 65%]
+tests/test_catalog.py::test_attach_read_retries_when_another_process_holds_lock PASSED [ 66%]
+tests/test_m2_core.py::test_report_roundtrip_and_validation PASSED       [ 66%]
+tests/test_m2_core.py::test_fingerprints_and_source PASSED               [ 67%]
+tests/test_m2_core.py::test_dominance_conflict_and_no_dominance PASSED   [ 68%]
+tests/test_m2_core.py::test_leading_zero_and_decimal_precision PASSED    [ 68%]
+tests/test_m2_core.py::test_integer_overflow_and_array_width PASSED      [ 69%]
+tests/test_m2_core.py::test_text_dominant_scalar_and_json PASSED         [ 69%]
+tests/test_m2_core.py::test_native_type_families[float-float64] PASSED   [ 70%]
+tests/test_m2_core.py::test_native_type_families[typed-date] PASSED      [ 71%]
+tests/test_m2_core.py::test_native_type_families[map-map<string,int32>] PASSED [ 71%]
+tests/test_m2_core.py::test_native_type_families[json-json] PASSED       [ 72%]
+tests/test_m2_core.py::test_boolean_heuristic PASSED                     [ 73%]
+tests/test_m2_core.py::test_nested_path_types PASSED                     [ 73%]
+tests/test_m2_core.py::test_boundary_evidence_selects_extremes PASSED    [ 74%]
+tests/test_m2_core.py::test_validation_detects_bad_metrics PASSED        [ 74%]
+tests/test_m2_core.py::test_sniff_dtypes PASSED                          [ 75%]
+tests/test_m2_core.py::test_real_parquet_v5_roundtrip PASSED             [ 76%]
+tests/test_m2_core.py::test_native_extrema_are_merged_without_mutation PASSED [ 76%]
+tests/test_m2_core.py::test_nested_float_hint PASSED                     [ 77%]
+tests/test_m3_profilers.py::test_integer_array_overflow PASSED           [ 77%]
+tests/test_m3_profilers.py::test_id_check_across_partitions PASSED       [ 78%]
+tests/test_m3_profilers.py::test_csv_end_to_end PASSED                   [ 79%]
+tests/test_m3_profilers.py::test_parquet_end_to_end PASSED               [ 79%]
+tests/test_m3_profilers.py::test_csv_overflow_report PASSED              [ 80%]
+tests/test_m3_profilers.py::test_empty_and_null_parquet PASSED           [ 80%]
+tests/test_m3_profilers.py::test_parquet_nan_inf_and_special_column PASSED [ 81%]
+tests/test_m3_profilers.py::test_nested_and_long_text PASSED             [ 82%]
+tests/test_m3_profilers.py::test_parquet_nested_and_dates PASSED         [ 82%]
+tests/test_m3_profilers.py::test_hugeint_min_native_array PASSED         [ 83%]
+tests/test_m3_profilers.py::test_empty_csv_and_special_column PASSED     [ 84%]
+tests/test_m3_profilers.py::test_integer_array_exact_int128_bounds PASSED [ 84%]
+tests/test_m3_profilers.py::test_sample_csv_returns_consistent_counts PASSED [ 85%]
+tests/test_m3_profilers.py::test_csv_numeric_lexical_observations PASSED [ 85%]
+tests/test_m3_profilers.py::test_nested_limits PASSED                    [ 86%]
+tests/test_m4_e2e.py::test_reuse_force_and_canonical_id PASSED           [ 87%]
+tests/test_m4_e2e.py::test_resume_checkpoint PASSED                      [ 87%]
+tests/test_m4_e2e.py::test_excel_and_cli_audit PASSED                    [ 88%]
+tests/test_m4_e2e.py::test_concurrent_registration PASSED                [ 88%]
+tests/test_m4_e2e.py::test_csv_and_parquet_shadow_comparison PASSED      [ 89%]
+tests/test_m4_e2e.py::test_native_integer_overflow_and_single_aggregation PASSED [ 90%]
+tests/test_m4_e2e.py::test_published_report_recovers_after_catalog_error PASSED [ 90%]
+tests/test_m4_e2e.py::test_report_restored_from_catalog_when_deleted PASSED [ 91%]
+tests/test_m4_e2e.py::test_trusted_ids_skip_file_hashing PASSED          [ 92%]
+tests/test_m4_e2e.py::test_notebook_selection_and_background_task PASSED [ 92%]
+tests/test_m4_e2e.py::test_cli_scan PASSED                               [ 93%]
+tests/test_m4_e2e.py::test_reuse_creates_no_run_directory PASSED         [ 93%]
+tests/test_m4_e2e.py::test_scan_and_partition_timings[csv] PASSED        [ 94%]
+tests/test_m4_e2e.py::test_scan_and_partition_timings[parquet] PASSED    [ 95%]
+tests/test_m4_e2e.py::test_notebook_report_links PASSED                  [ 95%]
+tests/test_m4_e2e.py::test_notebook_parameters_and_excel_callbacks PASSED [ 96%]
+tests/test_m4_e2e.py::test_notebook_start_scan_forwards_form PASSED      [ 96%]
+tests/test_m4_e2e.py::test_missing_cached_report_writes_recovery_marker PASSED [ 97%]
+tests/test_m4_e2e.py::test_notebook_run_button_forwards_every_form_value PASSED [ 98%]
+tests/test_m4_e2e.py::test_sample_materialization_timing PASSED          [ 98%]
+tests/test_m4_e2e.py::test_single_report_write_and_complete_publish_timing PASSED [ 99%]
+tests/test_m4_e2e.py::test_cache_and_resume_return_timing PASSED         [100%]
+
+======================= 163 passed in 138.60s (0:02:18) ========================
