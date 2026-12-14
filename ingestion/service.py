@@ -1,5 +1,11 @@
 import json
 import os
+from dataclasses import asdict, replace
+from .dispatch import launch
+from .run_control import request_pause
+from .rejects import Outcomes, atomic, position
+from .models import Reconciliation, canonical
+from .state import outstanding
 from pathlib import Path
 
 from . import functions, probe_adapter, review
@@ -32,7 +38,8 @@ def _samples(rules, run_id, namespace, physical_types, limit, positions):
         wanted = [SourcePos(*p) for p in positions]
         ids = {p["partition_id"] for p in parts}
         if any(
-            p.partition_id not in ids or type(p.record_index) is not int or p.record_index < 1 for p in wanted
+            p.partition_id not in ids or type(p.record_index) is not int or p.record_index < 1
+            for p in wanted
         ):
             raise ValueError("Invalid preview position")
         if len(set(wanted)) != len(wanted) or len(wanted) > limit:
@@ -96,7 +103,11 @@ class IngestionService:
         return connection
 
     def _adapter(self, target: Target) -> TargetAdapter:
-        raise NotImplementedError("No production target adapters in PR1")
+        if target.backend == "mongodb":
+            from .targets.mongo import MongoAdapter
+
+            return MongoAdapter(self._store.known_target)
+        raise NotImplementedError("Unsupported business backend")
 
     def inspect_probe(self, report_path, *, input_binding=None, overrides=None) -> Inspection:
         return probe_adapter.inspect_probe(
@@ -123,7 +134,9 @@ class IngestionService:
         rules = review.normalize(draft, python_file, namespace=namespace)
         rules["target_identity"] = {"backend": draft.target.backend}
         columns = projected(rules, Snapshot(draft.target, "preview"))
-        return _samples(rules, None, namespace, {k: c.physical for k, c in columns.items()}, limit, positions)
+        return _samples(
+            rules, None, namespace, {k: c.physical for k, c in columns.items()}, limit, positions
+        )
 
     def preview(self, run_id, *, limit=3, positions=None) -> Preview:
         plan = self.get_plan(self.get_run(run_id).plan_id)
@@ -181,3 +194,100 @@ class IngestionService:
 
     def list_runs(self, *, source_id=None, status=None, offset=0, limit=100) -> Page:
         return self._store.list_runs(source_id=source_id, status=status, offset=offset, limit=limit)
+
+    def start_run(self, run_id, *, connection, request_id, expected_revision, max_records=1000):
+        plan = self.get_plan(self.get_run(run_id).plan_id)
+        self._adapter(Target.from_identity(plan.payload["target_identity"]))
+        return launch(
+            self._store,
+            self.work_root,
+            run_id,
+            self._connection(connection),
+            request_id,
+            expected_revision,
+            max_records,
+        )
+
+    def request_pause(self, run_id):
+        return request_pause(self._store, run_id)
+
+    def _results(self, run_id):
+        record = self._store.load_run(run_id)
+        rules = self.get_plan(record["summary"].plan_id).payload
+        return record, rules, Outcomes(self.work_root, run_id, rules)
+
+    def _bound(self, record, rules, connection):
+        identity = record["cursor"].get("target_identity")
+        if not identity:
+            raise ValueError("Unverified run target")
+        adapter = self._adapter(Target.from_identity(identity))
+        return adapter.bind(self._connection(connection), rules, record["options"], identity)
+
+    def read_examples(self, run_id, *, connection, limit=3) -> Preview:
+        record, rules, _ = self._results(run_id)
+        positions = record["stats"].get("examples", [])[:limit]
+        view = self.preview(run_id, positions=positions, limit=limit)
+        with self._bound(record, rules, connection) as writer:
+            docs = writer.lookup(row.document["_id"] for row in view.rows)
+            rows = tuple(
+                replace(row, document=writer.projection.approved(docs[row.document["_id"]]))
+                for row in view.rows
+                if row.document["_id"] in docs
+            )
+        return replace(view, rows=rows)
+
+    def list_outcomes(self, run_id, *, kind, partition_id=None, stage=None, offset=0, limit=100):
+        return self._results(run_id)[2].page(kind, partition_id, stage, offset, limit)
+
+    def export_outcomes(self, run_id, path, *, kind, selection=None):
+        return self._results(run_id)[2].export(kind, path, selection)
+
+    def reconcile(self, run_id, *, connection, applied=(), verify_skipped=None):
+        if applied:
+            raise NotImplementedError("Repair run verification requires repair runs")
+        record, rules, out = self._results(run_id)
+        rejected = {position(r) for r in out.rows("rejected")}
+        selected = {SourcePos(*p) for p in verify_skipped or ()}
+        skipped = (
+            {position(r): r for r in out.rows("skipped") if position(r) in selected} if selected else {}
+        )
+        if skipped.keys() != selected:
+            raise ValueError("Not a published skipped position")
+        conflicts = {}
+        verified = checked = 0
+        if selected:
+            view = self.preview(run_id, positions=selected, limit=len(selected))
+            with self._bound(record, rules, connection) as writer:
+                found = writer.lookup(row["document_id"] for row in skipped.values())
+                for item in view.rows:
+                    pos = item.source.pos
+                    key = skipped[pos]["document_id"]
+                    result, _ = writer.prepare(item)
+                    if key not in found or result.error or result.document["_id"] != key:
+                        continue
+                    verified += 1
+                    checked += skipped[pos]["reason_code"] == "DUPLICATE_UNCHECKED"
+                    diff = writer.projection.differences(result.document, found[key])
+                    if diff:
+                        conflicts[pos] = dict(stage="conflict", document_id=key, paths=diff)
+        unresolved = outstanding(rejected, conflicts)
+        return Reconciliation(
+            tuple(sorted(unresolved, key=lambda p: (out.parts[p.partition_id], p.record_index))),
+            conflicts,
+            verified,
+            record["summary"].unchecked_skipped - checked,
+        )
+
+    def export_result(self, run_id, path):
+        record, rules, out = self._results(run_id)
+        data = dict(
+            summary=asdict(record["summary"]),
+            stats=record["stats"],
+            observation_id=rules["source_binding"]["observation_id"],
+            target=record["cursor"].get("target_identity"),
+            published=record["cursor"].get("published", 0),
+            pending_rows=(record["pending"] or {}).get("rows", 0),
+        )
+        with atomic(path) as temp:
+            temp.write_text(canonical(data), encoding="utf-8")
+        return Path(path)
