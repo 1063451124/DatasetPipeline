@@ -1,0 +1,88 @@
+{
+  "counts": [
+    [
+      2,
+      2,
+      0,
+      0
+    ],
+    [
+      3,
+      3,
+      0,
+      0
+    ]
+  ],
+  "documents": [
+    {
+      "_id": "001",
+      "f": {
+        "$numberDouble": "1.25"
+      },
+      "flag": true,
+      "items": [
+        {
+          "$numberInt": "2"
+        },
+        {
+          "$numberInt": "1"
+        },
+        {
+          "$numberInt": "2"
+        }
+      ],
+      "key": "001",
+      "small": {
+        "$numberInt": "42"
+      },
+      "stamp": {
+        "$date": {
+          "$numberLong": "-1"
+        }
+      },
+      "wide": {
+        "$numberLong": "1"
+      }
+    },
+    {
+      "_id": "002",
+      "f": {
+        "$numberDouble": "0.0"
+      },
+      "flag": false,
+      "items": [],
+      "key": "002",
+      "small": {
+        "$numberInt": "0"
+      },
+      "stamp": {
+        "$date": {
+          "$numberLong": "1704067200111"
+        }
+      },
+      "wide": {
+        "$numberLong": "2"
+      }
+    },
+    {
+      "_id": "003",
+      "f": {
+        "$numberDouble": "-2.25"
+      },
+      "flag": true,
+      "items": [
+        {
+          "$numberInt": "3"
+        }
+      ],
+      "key": "003",
+      "small": {
+        "$numberInt": "-2"
+      },
+      "stamp": null,
+      "wide": {
+        "$numberLong": "3"
+      }
+    }
+  ]
+}

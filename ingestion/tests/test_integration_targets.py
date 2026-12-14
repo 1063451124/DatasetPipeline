@@ -52,7 +52,8 @@ class MongoCase:
     def indexes(self):
         return {x["name"]: list(x["key"].items()) for x in self.col.list_indexes()}
 
-    def reference(self, types, version):
+    def reference(self, types):
+        version = "1.3.9"
         from bson.json_util import dumps, CANONICAL_JSON_OPTIONS
 
         for name in ("old", "ingestion_metadata", "ingestion_submissions"):
@@ -213,7 +214,7 @@ def target(request, tmp_path):
         db.close()
 
 
-def compare(target, version):
+def exercise_reference_rows(target, *, with_dates=False):
     types = ["string", "int64", "int32", "boolean", "float64", "array<int32>"]
     columns = ["key", "wide", "small", "flag", "f", "items"]
     rows = [
@@ -221,7 +222,7 @@ def compare(target, version):
         ["002", 2, 0, "false", "0", "[]"],
         ["003", 3, -2, "true", "-2.25", "[3]"],
     ]
-    if version.endswith("post1"):
+    if with_dates:
         columns.append("stamp")
         types.append("datetime")
         for row, t in zip(rows, ("1969-12-31T23:59:59.999999999Z", "2024-01-01T08:00:00.111999+08:00", "")):
@@ -229,16 +230,19 @@ def compare(target, version):
     target.prepare(target.draft(rows, columns=columns, types=types))
     a = target.execute(2, status="paused")
     b = target.execute()
-    assert [stats(a), stats(b)] == target.db.reference(types, version) == [[2, 2, 0, 0], [3, 3, 0, 0]]
-    assert all(row["run_id"] == target.rid for row in target.db.documents())
+    counts = [stats(a), stats(b)]
+    assert counts == [[2, 2, 0, 0], [3, 3, 0, 0]]
+    documents = target.db.documents()
+    assert all(row["run_id"] == target.rid for row in documents)
     assert target.svc.get_plan(b.plan_id).observation_id == target.plan.observation_id
     assert len(target.svc.read_examples(b.run_id, connection=target.conn).rows) == 3
     assert not (target.path / "skipped.parquet").exists()
-    return target.db.documents()
+    return types, counts, documents
 
 
 def test_i01_reference(target):
-    compare(target, "1.3.9")
+    types, counts, _ = exercise_reference_rows(target)
+    assert counts == target.db.reference(types)
 
 
 @pytest.mark.parametrize("check", [True, False])
@@ -335,11 +339,19 @@ def test_i05_nested(target, storage):
     assert target.db.documents() == [dict(_id="001", run_id=target.rid, plan_id="001", v=expected)]
 
 
-def test_m01_post1(target):
+def test_m01_bson_dates(target):
     from bson import Int64
     from datetime import datetime, timezone
 
-    a, b, c = compare(target, "1.3.9.post1")
+    from bson.json_util import CANONICAL_JSON_OPTIONS, dumps
+
+    # PR3a recorded the date comparison in canonical Extended JSON (pytest.txt L365–366).
+    expected = json.loads(Path(__file__).with_name("m01_bson_dates.json").read_text(encoding="utf-8"))
+    _, counts, documents = exercise_reference_rows(target, with_dates=True)
+    business = [{k: v for k, v in row.items() if k != "run_id"} for row in documents]
+    assert counts == expected["counts"]
+    assert json.loads(dumps(business, json_options=CANONICAL_JSON_OPTIONS)) == expected["documents"]
+    a, b, c = documents
     assert type(a["wide"]) is Int64 and type(a["small"]) is int
     assert type(a["flag"]) is bool and type(a["f"]) is float
     assert a["stamp"] == datetime(1969, 12, 31, 23, 59, 59, 999000, tzinfo=timezone.utc)
