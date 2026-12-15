@@ -8,7 +8,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from uuid import uuid4
 
-from .models import Page, Plan, RunSummary, Status, Target, canonical, digest
+from .models import Page, Plan, RunSummary, Status, Target, canonical, digest, sanitize_text
 
 DDL = """
 CREATE TABLE IF NOT EXISTS metadata.ingestion_plans (
@@ -33,8 +33,46 @@ CREATE INDEX IF NOT EXISTS idx_ingestion_run_plan ON metadata.ingestion_runs(pla
 PLAN = """plan_id, observation_id, based_on_plan_id, approval_request_id, plan_version,
           plan_json, plan_digest, reviewer"""
 RUN = """r.run_id,r.plan_id,r.revision,r.status,r.reason_code,r.options_json,
-         r.cursor_and_schema_json,r.pending_json,r.stats_and_error_json,r.owner_id,r.pause_requested"""
+         r.cursor_and_schema_json,r.pending_json,r.stats_and_error_json,r.owner_id,r.pause_requested,
+         r.parent_run_id"""
 TAG = "__ingestion_jsonb_v1__"
+
+
+def _major_minor(value):
+    if isinstance(value, (tuple, list)):
+        if len(value) < 2 or not all(type(x) is int for x in value[:2]):
+            raise RuntimeError("Requires CPython 3.10 and DuckDB 1.5.x")
+        return (value[0], value[1])
+    if isinstance(value, str):
+        parts = value.strip().split(".")
+        if len(parts) < 2:
+            raise RuntimeError("Requires CPython 3.10 and DuckDB 1.5.x")
+        try:
+            major = int(parts[0])
+            digits = ""
+            for ch in parts[1]:
+                if ch.isdigit():
+                    digits += ch
+                else:
+                    break
+            if not digits:
+                raise ValueError
+            return (major, int(digits))
+        except ValueError:
+            raise RuntimeError("Requires CPython 3.10 and DuckDB 1.5.x") from None
+    raise RuntimeError("Requires CPython 3.10 and DuckDB 1.5.x")
+
+
+def verify_runtime(impl=None, python_version=None, duckdb_version=None):
+    actual_impl = sys.implementation.name if impl is None else impl
+    actual_py = sys.version_info[:2] if python_version is None else _major_minor(python_version)
+    if duckdb_version is None:
+        import duckdb
+
+        duckdb_version = duckdb.__version__
+    actual_duckdb = _major_minor(duckdb_version)
+    if actual_impl != "cpython" or actual_py != (3, 10) or actual_duckdb != (1, 5):
+        raise RuntimeError("Requires CPython 3.10 and DuckDB 1.5.x")
 
 
 def _encode(value, pg):
@@ -69,25 +107,24 @@ def _plan(row, pg):
 
 class MetadataStore:
     def __init__(self, control):
-        import duckdb
+        verify_runtime()
         from dataset_catalog import open_catalog
 
-        if (
-            sys.implementation.name != "cpython"
-            or sys.version_info[:2] != (3, 10)
-            or duckdb.__version__.split(".")[:2] != ["1", "5"]
-        ):
-            raise RuntimeError("Requires CPython 3.10 and DuckDB 1.5.x")
         self.pg = control.mode == "postgres"
         self.control = control
         if not self.pg:
             Path(control.value).parent.mkdir(parents=True, exist_ok=True)
-        if self.pg and not control.value.startswith(("postgres://", "postgresql://")):
-            from dataset_catalog.postgres_store import PostgresCatalog
+        try:
+            if self.pg and not control.value.startswith(("postgres://", "postgresql://")):
+                from dataset_catalog.postgres_store import PostgresCatalog
 
-            self.catalog = PostgresCatalog(control.value)
-        else:
-            self.catalog = open_catalog(control.value)
+                self.catalog = PostgresCatalog(control.value)
+            else:
+                self.catalog = open_catalog(control.value)
+        except Exception as exc:
+            raise RuntimeError(
+                sanitize_text(f"Catalog init failed ({type(exc).__name__})", (control.value,))
+            ) from None
         self.catalog_call("ensure_schema")
         with self._session(write=True) as query:
             if self.pg:
@@ -96,7 +133,7 @@ class MetadataStore:
                 if sql.strip():
                     query(sql)
             query(f"SELECT {PLAN},created_at FROM metadata.ingestion_plans LIMIT 0")
-            query(f"""SELECT {RUN},parent_run_id,create_request_id,created_at,updated_at,finished_at
+            query(f"""SELECT {RUN},create_request_id,created_at,updated_at,finished_at
                       FROM metadata.ingestion_runs r LIMIT 0""")
 
     def _lock(self):
@@ -111,6 +148,8 @@ class MetadataStore:
         except Exception as exc:
             if not self.pg:
                 raise
+            if getattr(exc, "sqlstate", "") and str(exc.sqlstate).startswith("28") or "authentication failed" in str(exc).lower():
+                raise RuntimeError("AUTH") from None
             raise RuntimeError(f"Catalog {method} failed ({type(exc).__name__})") from None
 
     @contextmanager
@@ -121,6 +160,17 @@ class MetadataStore:
             try:
                 connection = psycopg.connect(self.control.value)
             except psycopg.Error as exc:
+                state = exc.sqlstate or ""
+                msg = str(exc).lower()
+                if (
+                    state.startswith("28")
+                    or "authentication failed" in msg
+                    or ("role " in msg and "does not exist" in msg)
+                    or "no pg_hba.conf" in msg
+                ):
+                    raise RuntimeError("AUTH") from None
+                raise RuntimeError(f"Control connection failed ({type(exc).__name__})") from None
+            except Exception as exc:
                 raise RuntimeError(f"Control connection failed ({type(exc).__name__})") from None
             with connection as con:
                 yield lambda sql, args=(): con.execute(sql.replace("?", "%s"), args)
@@ -191,7 +241,16 @@ class MetadataStore:
                 raise ValueError("Approval request conflict")
         return saved
 
-    def create_run(self, plan_id, *, request_id, options=None, document_limit=None):
+    def create_run(
+        self,
+        plan_id,
+        *,
+        request_id,
+        options=None,
+        document_limit=None,
+        parent_run_id=None,
+        selection=None,
+    ):
         parts = self.get_plan(plan_id).payload["source_binding"]["partitions"]
         options = {} if options is None else dict(options)
         if not isinstance(request_id, str) or not request_id.strip():
@@ -208,17 +267,32 @@ class MetadataStore:
             document_limit is not None and options["max_document_bytes"] > document_limit
         ):
             raise ValueError("Invalid document budget")
-        options.update(expected=sum(p["expected_rows"] for p in parts), format_version=2)
-        cursor = {"partition_id": parts[0]["partition_id"], "record_index": 1}
+        if selection is not None:
+            if not selection or not parent_run_id:
+                raise ValueError("Repair run requires parent_run_id and non-empty selection")
+            options.update(
+                expected=len(selection),
+                format_version=2,
+                repair=True,
+                selection_digest=digest(canonical([list(p) for p in selection])),
+            )
+            cursor = {"partition_id": selection[0].partition_id, "record_index": selection[0].record_index}
+            reason = "REPAIR"
+        else:
+            options.update(expected=sum(p["expected_rows"] for p in parts), format_version=2)
+            cursor = {"partition_id": parts[0]["partition_id"], "record_index": 1}
+            reason = "NEW"
         with self._session(write=True) as q:
             q(
-                """INSERT INTO metadata.ingestion_runs (run_id,plan_id,create_request_id,status,reason_code,
-                 options_json,cursor_and_schema_json,stats_and_error_json,created_at,updated_at)
-                 VALUES (?,?,?,'prepared','NEW',?,?,?,now(),now()) ON CONFLICT DO NOTHING""",
+                """INSERT INTO metadata.ingestion_runs (run_id,plan_id,parent_run_id,create_request_id,status,
+                 reason_code,options_json,cursor_and_schema_json,stats_and_error_json,created_at,updated_at)
+                 VALUES (?,?,?,?,'prepared',?,?,?,?,now(),now()) ON CONFLICT DO NOTHING""",
                 (
                     uuid4().hex,
                     plan_id,
+                    parent_run_id,
                     request_id,
+                    reason,
                     _encode(options, self.pg),
                     _encode(cursor, self.pg),
                     "{}",
@@ -227,7 +301,12 @@ class MetadataStore:
             row = q(
                 f"SELECT {RUN} FROM metadata.ingestion_runs r WHERE create_request_id=?", [request_id]
             ).fetchone()
-            if not row or row[1] != plan_id or _decode(row[5], self.pg) != options:
+            if (
+                not row
+                or row[1] != plan_id
+                or row[11] != parent_run_id
+                or _decode(row[5], self.pg) != options
+            ):
                 raise ValueError("Run request conflict")
         return self._summary(row)
 
@@ -246,6 +325,7 @@ class MetadataStore:
             stats.get("unchecked_skipped", 0),
             budget,
             stats.get("retry_at"),
+            row[11],
         )
 
     def get_run(self, run_id):

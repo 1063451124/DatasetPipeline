@@ -1,5 +1,6 @@
 """One provisional source range at a time. No control transaction spans external I/O."""
 
+import shutil
 import time
 from collections import Counter
 from dataclasses import replace
@@ -9,6 +10,7 @@ from .functions import reopen_functions
 from .models import Outcome, Status
 from .readers import SourceReader, SourceError, projection
 from .rejects import Outcomes
+from .repair import collect_anchors, group_selection_by_partition, has_selection, load_selection
 from .state import ACTIVE, DELAYS
 from .transform import Transform
 
@@ -59,12 +61,28 @@ def packages(reader, control, writer, transform, policies):
 class Pipeline:
     def __init__(self, control, root, adapter, connection):
         self.c = control
+        self.root = root
         self.plan = control.store.get_plan(control.plan_id)
         self.rules = self.plan.payload
         self.parts = self.rules["source_binding"]["partitions"]
         self.out = Outcomes(root, control.run_id, self.rules)
         self.adapter = adapter
         self.connection = connection
+        self.selection_by_part = None
+        self.anchors_by_part = {}
+        if control.options.get("repair") or has_selection(root, control.run_id):
+            sel = load_selection(
+                root,
+                control.run_id,
+                expected_digest=control.options.get("selection_digest"),
+            )
+            self.selection_by_part = group_selection_by_partition(sel, self.parts)
+            csv_pids = {
+                p["partition_id"]
+                for i, p in enumerate(self.parts)
+                if self.selection_by_part[i] and p["parser"]["format"] == "csv"
+            }
+            self.anchors_by_part = collect_anchors(root, control.parent_run_id, self.rules, csv_pids)
 
     def _identity(self, oid, n):
         c = self.c
@@ -97,9 +115,11 @@ class Pipeline:
             or c.pending["end"]["record_index"] != end["record_index"]
         ):
             raise SourceError("PENDING_MISMATCH")
-        for first, last, kind, code in c.pending.get("confirmed", ()):
+        for entry in c.pending.get("confirmed", ()):
+            first, last, kind, code = entry[:4]
+            detail = entry[4] if len(entry) > 4 else ""
             for i in range(first, last):
-                done[i] = Outcome(rows[i], kind, code)
+                done[i] = Outcome(rows[i], kind, code, detail)
         for i, row in enumerate(rows):
             if row.error:
                 done[i] = Outcome(row, "write" if row.document else "transform", row.error.code)
@@ -122,7 +142,8 @@ class Pipeline:
         if reason:
             c.pending["stop"] = stop
             eof = False
-            end = _position(self.parts[s.completed_parts], start["record_index"] + length)
+            next_rec = rows[length].source.pos.record_index if length < len(rows) else end["record_index"]
+            end = _position(self.parts[s.completed_parts], next_rec)
         if any(out.kind != "inserted" for out in results):
             self._receipts(done)
             try:
@@ -135,9 +156,14 @@ class Pipeline:
 
     def _recover(self, writer):
         c = self.c
-        part = self.parts[c.state.completed_parts]
+        part_idx = c.state.completed_parts
+        part = self.parts[part_idx]
+        selected = self.selection_by_part[part_idx] if self.selection_by_part is not None else None
+        anchors = self.anchors_by_part.get(part["partition_id"])
         transform = Transform(self.rules, reopen_functions(self.plan), c.run_id)
-        with SourceReader.open(part, c.pending["start"], projection(self.rules)) as reader:
+        with SourceReader.open(
+            part, c.pending["start"], projection(self.rules), selection=selected, anchors=anchors
+        ) as reader:
             batch = next(packages(reader, c, writer, transform, self.rules["policies"]))
             self._batch(writer, *batch)
 
@@ -148,10 +174,11 @@ class Pipeline:
             out = done[i]
             if out.result.error:
                 continue
-            if ranges and ranges[-1][1:] == [i, out.kind, out.code]:
+            tag = [out.kind, out.code, out.detail] if out.detail else [out.kind, out.code]
+            if ranges and ranges[-1][1] == i and ranges[-1][2:] == tag:
                 ranges[-1][1] += 1
             else:
-                ranges.append([i, i + 1, out.kind, out.code])
+                ranges.append([i, i + 1, *tag])
         c.pending["confirmed"] = ranges
         c.save(c.state, "receipts")
 
@@ -172,12 +199,23 @@ class Pipeline:
             s = replace(s, counts=replace(s.counts, pending_rows=len(results)))
         new = s.settle(s.revision, s.owner_id, part_finished=eof, **increments)
         if eof and new.completed_parts < len(self.parts):
-            end = _position(self.parts[new.completed_parts], 1)
+            next_idx = (
+                self.selection_by_part[new.completed_parts][0]
+                if self.selection_by_part is not None and self.selection_by_part[new.completed_parts]
+                else 1
+            )
+            end = _position(self.parts[new.completed_parts], next_idx)
         c.pending = None
-        for key in ("cookie", "runtime", "physical_line", "row_group", "row_in_group"):
+        for key in ("cookie", "runtime", "physical_line", "stream_record", "row_group", "row_in_group"):
             c.cursor.pop(key, None)
         c.cursor.update(end)
         c.save(new, "settled")
+
+    def _cleanup_parts(self):
+        try:
+            shutil.rmtree(self.root / "runs" / self.c.run_id / "parts", ignore_errors=True)
+        except OSError:
+            pass
 
     def _drive(self, writer):
         c = self.c
@@ -186,9 +224,15 @@ class Pipeline:
         while c.state.completed_parts < len(self.parts):
             if not c.pending and not c.state.remaining() and c.state.counts.unsettled:
                 break
-            part = self.parts[c.state.completed_parts]
+            part_idx = c.state.completed_parts
+            part = self.parts[part_idx]
+            selected = self.selection_by_part[part_idx] if self.selection_by_part is not None else None
+            if selected is not None and not selected:
+                self._settle([], _position(part, 1), True, None)
+                continue
             cursor = c.pending["start"] if c.pending else c.cursor
-            with SourceReader.open(part, cursor, columns) as reader:
+            anchors = self.anchors_by_part.get(part["partition_id"])
+            with SourceReader.open(part, cursor, columns, selection=selected, anchors=anchors) as reader:
                 if not part["expected_rows"]:
                     if reader.read_batch(1) or not reader.eof:
                         raise SourceError("INVALID_EMPTY")
@@ -202,6 +246,8 @@ class Pipeline:
         s = c.state
         new = s.boundary(s.revision, s.owner_id, published=True, eof=s.completed_parts == len(self.parts))
         c.save(new, "published")
+        if new.status == Status.COMPLETED:
+            self._cleanup_parts()
 
     def _attempt(self):
         c = self.c
@@ -212,12 +258,12 @@ class Pipeline:
         if not c.pending and (c.state.pause_requested or c.state.completed_parts == len(self.parts)):
             self._publish()
             s = c.state
-            c.save(
-                s.boundary(
-                    s.revision, s.owner_id, published=True, eof=s.completed_parts == len(self.parts)
-                ),
-                "published",
+            new = s.boundary(
+                s.revision, s.owner_id, published=True, eof=s.completed_parts == len(self.parts)
             )
+            c.save(new, "published")
+            if new.status == Status.COMPLETED:
+                self._cleanup_parts()
             return
         previous = c.cursor.get("target_identity")
         if previous:
@@ -265,11 +311,13 @@ class Pipeline:
             except ConnectionError:
                 self._fail("TRANSIENT")
             except SourceError as exc:
-                self._fail("INVALID_ROW" if str(exc) == "INVALID_ROW" else "SOURCE_CHANGED")
+                msg = str(exc)
+                self._fail(msg if msg in ("INVALID_ROW", "SELECTION_CHANGED") else "SOURCE_CHANGED")
             except Exception as exc:
                 safe = {
                     "AUTH",
                     "MONGO_COMMAND",
+                    "PG_COMMAND",
                     "INSTANCE_CHANGED",
                     "STRUCTURE_CHANGED",
                     "COLLECTION_CHANGED",

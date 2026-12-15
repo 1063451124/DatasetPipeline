@@ -8,7 +8,7 @@ from .models import Reconciliation, canonical
 from .state import outstanding
 from pathlib import Path
 
-from . import functions, probe_adapter, review
+from . import functions, probe_adapter, repair, review
 from .readers import SourceReader, projection
 from .transform import Transform
 from .metadata_store import MetadataStore
@@ -29,11 +29,13 @@ from .models import (
 from .targets.common import Snapshot, TargetAdapter, projected
 
 
-def _samples(rules, run_id, namespace, physical_types, limit, positions):
+def _samples(rules, run_id, namespace, physical_types, limit, positions, *, selection=None):
     if type(limit) is not int or limit < 1:
         raise ValueError("Expected positive preview limit")
     parts = rules["source_binding"]["partitions"]
     wanted = None
+    if positions is None and selection is not None:
+        positions = selection[:limit]
     if positions is not None:
         wanted = [SourcePos(*p) for p in positions]
         ids = {p["partition_id"] for p in parts}
@@ -44,23 +46,23 @@ def _samples(rules, run_id, namespace, physical_types, limit, positions):
             raise ValueError("Invalid preview position")
         if len(set(wanted)) != len(wanted) or len(wanted) > limit:
             raise ValueError("Duplicate positions or preview limit exceeded")
+        if selection is not None and not set(wanted).issubset(selection):
+            raise ValueError("Invalid repair preview position")
     transform = Transform(rules, namespace, run_id)
     results = {}
     columns = projection(rules)
     for part in parts:
         pid = part["partition_id"]
-        selected = None if wanted is None else {p.record_index for p in wanted if p.partition_id == pid}
+        selected = None if wanted is None else sorted(p.record_index for p in wanted if p.partition_id == pid)
         if selected is not None and not selected:
             continue
-        cursor = {"record_index": min(selected)} if selected else None
-        with SourceReader.open(part, cursor, columns) as reader:
+        with SourceReader.open(part, None, columns, selection=selected) as reader:
             while not reader.eof:
-                count = limit - len(results) if selected is None else max(selected) - reader.next_record + 1
+                count = limit - len(results) if selected is None else len(selected)
                 if count <= 0:
                     break
                 for row in reader.read_batch(min(count, 1024)):
-                    if selected is None or row.pos.record_index in selected:
-                        results[row.pos] = transform(row)
+                    results[row.pos] = transform(row)
         if len(results) == limit:
             break
     if wanted is not None and set(wanted) != results.keys():
@@ -137,9 +139,19 @@ class IngestionService:
         )
 
     def preview(self, run_id, *, limit=3, positions=None) -> Preview:
-        plan = self.get_plan(self.get_run(run_id).plan_id)
+        record = self._store.load_run(run_id)
+        plan = self.get_plan(record["summary"].plan_id)
         rules = plan.payload
         columns = rules["approved_changes"]["after"]["columns"]
+        sel = (
+            repair.load_selection(
+                self.work_root,
+                run_id,
+                expected_digest=record["options"].get("selection_digest"),
+            )
+            if record["options"].get("repair") or repair.has_selection(self.work_root, run_id)
+            else None
+        )
         return _samples(
             rules,
             run_id,
@@ -147,6 +159,7 @@ class IngestionService:
             {c["name"]: c["physical"] for c in columns},
             limit,
             positions,
+            selection=sel,
         )
 
     def check_target(self, draft: PlanDraft, *, connection: Connection) -> TargetReview:
@@ -224,7 +237,7 @@ class IngestionService:
         if not identity:
             raise ValueError("Unverified run target")
         adapter = self._adapter(Target.from_identity(identity))
-        return adapter.bind(self._connection(connection), rules, record["options"], identity)
+        return adapter.bind(self._connection(connection), rules, record["options"], identity, read_only=True)
 
     def read_examples(self, run_id, *, connection, limit=3) -> Preview:
         record, rules, _ = self._results(run_id)
@@ -245,35 +258,170 @@ class IngestionService:
     def export_outcomes(self, run_id, path, *, kind, selection=None):
         return self._results(run_id)[2].export(kind, path, selection)
 
-    def reconcile(self, run_id, *, connection, applied=(), verify_skipped=None):
+    def _verify_applied(self, parent_run_id, parent_plan, parent_cursor, applied, connection):
+        applied_ids = (applied,) if isinstance(applied, str) else tuple(applied or ())
+        resolved = set()
+        for rep_id in dict.fromkeys(applied_ids):
+            rep_rec, rep_rules, rep_out = self._results(rep_id)
+            if not (rep_rec["options"].get("repair") or repair.has_selection(self.work_root, rep_id)):
+                raise ValueError("Not a repair run")
+            repair.validate_run_settled(rep_rec)
+            seen = {rep_id}
+            cur_rec = rep_rec
+            lineage_ok = False
+            while cur_rec["summary"].parent_run_id:
+                pid = cur_rec["summary"].parent_run_id
+                if pid == parent_run_id:
+                    lineage_ok = True
+                    break
+                if pid in seen:
+                    raise ValueError("Cyclic repair lineage")
+                seen.add(pid)
+                cur_rec = self._store.load_run(pid)
+            if not lineage_ok:
+                raise ValueError("Repair run does not belong to parent run lineage")
+            rep_plan = self.get_plan(rep_rec["summary"].plan_id)
+            repair.compatible_plans(parent_plan, rep_plan, parent_cursor)
+            rep_settled = repair.load_selection(
+                self.work_root,
+                rep_id,
+                expected_digest=rep_rec["options"].get("selection_digest"),
+            )[: rep_rec["summary"].read]
+            rep_rejected = {position(r) for r in rep_out.rows("rejected")}
+            candidates = [pos for pos in rep_settled if pos not in rep_rejected]
+            if not candidates:
+                continue
+            rep_view = self.preview(rep_id, positions=candidates, limit=len(candidates))
+            with self._bound(rep_rec, rep_rules, connection) as rep_writer:
+                prepared = []
+                for item in rep_view.rows:
+                    res, _ = rep_writer.prepare(item)
+                    if not res.error and res.document is not None:
+                        prepared.append(res)
+                found = rep_writer.lookup(res.document["_id"] for res in prepared)
+                for res in prepared:
+                    key = res.document["_id"]
+                    actual = found.get(key)
+                    if actual is not None and not rep_writer.projection.differences(res.document, actual):
+                        resolved.add(res.source.pos)
+        return resolved
+
+    def create_repair_run(
+        self,
+        parent_run_id,
+        plan_id=None,
+        *,
+        request_id,
+        kinds=(),
+        kind=None,
+        positions=None,
+        selection=None,
+        corrections=None,
+        connection=None,
+        verify_skipped=None,
+        applied=(),
+        options=None,
+    ) -> RunSummary:
+        if corrections:
+            raise ValueError("Apply corrections via a newly approved plan_id")
+        req_kinds = [kinds] if isinstance(kinds, str) else list(kinds or ())
+        if kind is not None:
+            req_kinds.append(kind)
+        if any(k not in {"rejected", "skipped", "outstanding"} for k in req_kinds):
+            raise ValueError("Unknown repair kind")
+        if positions is not None and selection is not None:
+            raise ValueError("Specify either positions or selection")
+        raw_positions = positions if positions is not None else selection
+        parent_record = self._store.load_run(parent_run_id)
+        repair.validate_run_settled(parent_record)
+        parent_plan = self.get_plan(parent_record["summary"].plan_id)
+        parent_rules = parent_plan.payload
+        target_plan_id = parent_plan.plan_id if plan_id is None else plan_id
+        repair_plan = self.get_plan(target_plan_id)
+        repair.compatible_plans(parent_plan, repair_plan, parent_record["cursor"])
+        selected = set(repair.read_selection_arg(raw_positions)) if raw_positions is not None else set()
+        if "rejected" in req_kinds:
+            selected.update(repair.published_positions(self.work_root, parent_run_id, parent_rules, "rejected"))
+        if "skipped" in req_kinds:
+            selected.update(repair.published_positions(self.work_root, parent_run_id, parent_rules, "skipped"))
+        if "outstanding" in req_kinds:
+            if verify_skipped is not None or applied or connection is not None:
+                if connection is None:
+                    raise ValueError("Connection required for reconciliation")
+                rec = self.reconcile(
+                    parent_run_id,
+                    connection=connection,
+                    applied=applied,
+                    verify_skipped=verify_skipped,
+                )
+                selected.update(rec.outstanding)
+            else:
+                selected.update(
+                    repair.published_positions(self.work_root, parent_run_id, parent_rules, "rejected")
+                )
         if applied:
-            raise NotImplementedError("Repair run verification requires repair runs")
-        record, rules, out = self._results(run_id)
-        rejected = {position(r) for r in out.rows("rejected")}
-        selected = {SourcePos(*p) for p in verify_skipped or ()}
-        skipped = (
-            {position(r): r for r in out.rows("skipped") if position(r) in selected} if selected else {}
+            if connection is None:
+                raise ValueError("Connection required to verify applied repairs")
+            selected.difference_update(
+                self._verify_applied(parent_run_id, parent_plan, parent_record["cursor"], applied, connection)
+            )
+        is_settled = repair.settled_filter(self.work_root, parent_record, parent_rules)
+        for pos in selected:
+            if not is_settled(pos):
+                raise ValueError(f"Position outside settled parent range: {pos}")
+        if not selected:
+            raise ValueError("Empty repair selection")
+        part_order = {
+            p["partition_id"]: i for i, p in enumerate(parent_rules["source_binding"]["partitions"])
+        }
+        ordered = tuple(sorted(selected, key=lambda p: (part_order[p.partition_id], p.record_index)))
+        adapter = self._adapter(Target.from_identity(repair_plan.payload["target_identity"]))
+        summary = self._store.create_run(
+            target_plan_id,
+            request_id=request_id,
+            options=options,
+            document_limit=getattr(adapter, "document_limit", None),
+            parent_run_id=parent_run_id,
+            selection=ordered,
         )
-        if skipped.keys() != selected:
-            raise ValueError("Not a published skipped position")
+        repair.write_selection(self.work_root, summary.run_id, ordered)
+        return summary
+
+    def reconcile(self, run_id, *, connection, applied=(), verify_skipped=None):
+        record, rules, out = self._results(run_id)
+        repair.validate_run_settled(record)
+        parent_plan = self.get_plan(record["summary"].plan_id)
+        rejected = {position(r) for r in out.rows("rejected")}
+        all_skipped = {position(r): r for r in out.rows("skipped")} if verify_skipped is not None else {}
+        if verify_skipped == "all":
+            selected = set(all_skipped)
+        else:
+            selected = {SourcePos(*p) for p in verify_skipped or ()}
+            if not selected.issubset(all_skipped):
+                raise ValueError("Not a published skipped position")
         conflicts = {}
         verified = checked = 0
         if selected:
-            view = self.preview(run_id, positions=selected, limit=len(selected))
+            ordered_selected = sorted(selected, key=lambda p: (out.parts[p.partition_id], p.record_index))
+            view = self.preview(run_id, positions=ordered_selected, limit=len(ordered_selected))
             with self._bound(record, rules, connection) as writer:
-                found = writer.lookup(row["document_id"] for row in skipped.values())
+                found = writer.lookup(all_skipped[pos]["document_id"] for pos in ordered_selected)
                 for item in view.rows:
                     pos = item.source.pos
-                    key = skipped[pos]["document_id"]
+                    key = all_skipped[pos]["document_id"]
                     result, _ = writer.prepare(item)
-                    if key not in found or result.error or result.document["_id"] != key:
+                    if result.error or result.document["_id"] != key:
                         continue
                     verified += 1
-                    checked += skipped[pos]["reason_code"] == "DUPLICATE_UNCHECKED"
+                    checked += all_skipped[pos]["reason_code"] == "DUPLICATE_UNCHECKED"
+                    if key not in found:
+                        conflicts[pos] = dict(stage="conflict", document_id=key, paths=[("_id",)], missing=True)
+                        continue
                     diff = writer.projection.differences(result.document, found[key])
                     if diff:
                         conflicts[pos] = dict(stage="conflict", document_id=key, paths=diff)
-        unresolved = outstanding(rejected, conflicts)
+        resolved = self._verify_applied(run_id, parent_plan, record["cursor"], applied, connection) if applied else set()
+        unresolved = outstanding(rejected, conflicts, resolved)
         return Reconciliation(
             tuple(sorted(unresolved, key=lambda p: (out.parts[p.partition_id], p.record_index))),
             conflicts,

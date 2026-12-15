@@ -1,10 +1,50 @@
 """Values only. Mutable forms never double as approved records."""
 import json
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import unquote, urlsplit
+
+
+_URI_USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@")
+_DSN_SECRET = re.compile(r"(?i)\b(password|pass|pwd|secret|token)\s*=\s*(?:'[^']*'|\S+)")
+
+
+def _secret_tokens(secrets):
+    tokens = set()
+    for secret in secrets:
+        if not secret or not isinstance(secret, str):
+            continue
+        tokens.add(secret)
+        if "://" in secret:
+            try:
+                parsed = urlsplit(secret)
+            except ValueError:
+                parsed = None
+            if parsed and parsed.password:
+                tokens.add(parsed.password)
+                tokens.add(unquote(parsed.password))
+        for match in _DSN_SECRET.finditer(secret):
+            raw = match.group(0).split("=", 1)[1].strip()
+            if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+                raw = raw[1:-1]
+            if raw:
+                tokens.add(raw)
+    return sorted((t for t in tokens if t), key=len, reverse=True)
+
+
+def sanitize_text(text, secrets=(), max_len=None) -> str:
+    out = "" if text is None else str(text)
+    for token in _secret_tokens(secrets):
+        out = out.replace(token, "***")
+    out = _URI_USERINFO.sub(r"\1***@", out)
+    out = _DSN_SECRET.sub(r"\1=***", out)
+    if max_len is not None and len(out) > max_len:
+        out = out[:max_len]
+    return out
 
 
 def canonical(value) -> str:
@@ -182,6 +222,7 @@ class RunSummary:
     unchecked_skipped: int
     budget: int | None
     retry_at: str | None
+    parent_run_id: str | None = None
 
 
 class Page(NamedTuple):
@@ -238,6 +279,7 @@ class Outcome:
     result: Result
     kind: str
     code: str = ""
+    detail: str = ""
 
 
 @dataclass(frozen=True)
