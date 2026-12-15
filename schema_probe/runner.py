@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import sys
 from uuid import UUID, uuid4
+from contextlib import contextmanager
 
 import duckdb
 from filelock import FileLock
@@ -129,7 +130,8 @@ def validate_id_inputs(id_inputs, columns):
             raise ValueError("Invalid ID input group")
 
 
-def _identity(inputs: PreparedInputs, catalog, trusted: dict[str, str] | None, *, force_rescan: bool = False):
+def _identity(inputs: PreparedInputs, catalog, trusted: dict[str, str] | None, *, force_rescan: bool = False,
+              hash_progress=None):
     trusted = trusted or {}
     unknown = set(trusted) - {s.path for s in inputs.snapshots}
     if unknown:
@@ -146,9 +148,10 @@ def _identity(inputs: PreparedInputs, catalog, trusted: dict[str, str] | None, *
     if existing is not None:
         hashes = [p.sha256 for p in existing.partitions]
     elif force_rescan:
-        hashes = [compute_sha256(s.path) for s in snapshots]
+        hashes = [compute_sha256(s.path, hash_progress) if hash_progress else compute_sha256(s.path) for s in snapshots]
     else:
-        hashes = [trusted[s.path] if s.path in trusted else compute_sha256(s.path) for s in snapshots]
+        hashes = [trusted[s.path] if s.path in trusted else
+                  (compute_sha256(s.path, hash_progress) if hash_progress else compute_sha256(s.path)) for s in snapshots]
     verify_file_snapshots(snapshots)
     snapshots = tuple(replace(s, content_identity=sha.lower())
                       for s, sha in zip(snapshots, hashes, strict=True))
@@ -178,13 +181,13 @@ def _checkpoint(path: Path, signature: dict, partition_id: str):
 
 
 def _scan_partition(connection, inputs: PreparedInputs, index: int, mode: str,
-                    sample_percent: float | None, evidence_max_chars: int):
+                    sample_percent: float | None, evidence_max_chars: int, progress=None):
     snapshot = inputs.snapshots[index]
     parser = inputs.parsers[index]
     profile = profile_csv_partition if parser.format == "csv" else profile_parquet_partition
     return profile(connection, source_relation(snapshot.path, parser), list(inputs.columns),
                    snapshot.partition_id, sample_percent=sample_percent if mode == "sample" else None,
-                   evidence_max_chars=evidence_max_chars)
+                   evidence_max_chars=evidence_max_chars, progress=progress)
 
 
 def _observation(report: ProbeReport, content_id: str, params_id: str, path: Path, payload: dict) -> ProbeObservation:
@@ -241,7 +244,12 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
               sample_percent: float = 1.0, evidence_max_chars: int = 512,
               id_inputs: list[list[str]] | None = None, force_rescan: bool = False,
               trusted_content_ids: dict[str, str] | None = None,
-              run_dir: str | Path | None = None, sniff_rows: int = 20480, threads: int = 1) -> dict:
+              run_dir: str | Path | None = None, sniff_rows: int = 20480, threads: int = 8,
+              progress=None) -> dict:
+    def emit(**event):
+        if progress:
+            progress(**event)
+    emit(phase="prepare")
     paths = resolve_files(selection)
     validate_run_options(mode, sample_percent, threads, sniff_rows, evidence_max_chars,
                          force_rescan, run_dir, trusted_content_ids, paths)
@@ -256,20 +264,34 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
     inputs = prepare_files(paths, sniff_rows=sniff_rows, threads=threads)
     validate_id_inputs(id_inputs, inputs.columns)
     timings["prepare_files"] = perf_counter() - started
+    emit(phase="fingerprint", shards_total=len(inputs.snapshots))
     store = open_catalog(catalog)
     if not catalog.startswith(("postgres://", "postgresql://")):
         store = _LockedCatalog(store, catalog)
     store.ensure_schema()
     started = perf_counter()
-    inputs, snapshot_id = _identity(inputs, store, trusted_content_ids, force_rescan=force_rescan)
-    content_id = content_fingerprint(inputs.snapshots)
+    if mode == "sample":
+        snapshots = tuple(replace(s, edge_sha256=compute_edge_sha256(s.path)) for s in inputs.snapshots)
+        verify_file_snapshots(snapshots)
+        inputs = PreparedInputs(inputs.columns, inputs.parsers, snapshots)
+        snapshot_id = snapshot_fingerprint(snapshots)
+        content_id = "snapshot:" + snapshot_id
+    else:
+        bytes_read = 0
+        def hash_progress(count):
+            nonlocal bytes_read
+            bytes_read += count
+            emit(bytes_read=bytes_read)
+        inputs, snapshot_id = _identity(inputs, store, trusted_content_ids, force_rescan=force_rescan,
+                                        hash_progress=hash_progress if progress else None)
+        content_id = content_fingerprint(inputs.snapshots)
     params_id = params_fingerprint(
         mode, sample_percent, evidence_max_chars, id_inputs, ENGINE_VERSION,
         duckdb.__version__, [asdict(parser) for parser in inputs.parsers],
     )
     timings["fingerprint"] = perf_counter() - started
     binding = [{"partition_id": item.partition_id, "path": item.path} for item in inputs.snapshots]
-    if run_dir is None and not force_rescan:
+    if mode == "full" and run_dir is None and not force_rescan:
         previous = store.find_latest_observation(content_id, params_id)
         if previous is not None:
             report = ProbeReport.from_dict(previous.report_json)
@@ -304,6 +326,23 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
         report_path = run / "probe_report.json"
         if report_path.exists():
             publish_started = perf_counter()
+            if mode == "sample":
+                report = ProbeReport.from_dict(json.loads(report_path.read_text(encoding="utf-8")))
+                errors = validate_report(report)
+                recorded = [(s.partition_id, s.size_bytes, s.mtime_ns, s.content_identity, s.parser)
+                            for s in report.source_files]
+                expected = [(s.partition_id, s.size_bytes, s.mtime_ns, "snapshot:" + s.edge_sha256, asdict(p))
+                            for s, p in zip(inputs.snapshots, inputs.parsers, strict=True)]
+                recorded_params = params_fingerprint(
+                    report.scan.mode, report.scan.sample_percent, report.scan.evidence_max_chars, [],
+                    report.scan.engine_version, report.scan.duckdb_version, [s.parser for s in report.source_files])
+                if (errors or report.scan.mode != "sample" or report.source_id is not None
+                        or recorded != expected or recorded_params != params_id):
+                    raise ValueError("Invalid published sample report")
+                return {"report_path": str(report_path), "observation_id": report.observation_id,
+                        "source_id": None, "reused": False, "input_binding": binding,
+                        "publish_seconds": perf_counter() - publish_started,
+                        "total_seconds": perf_counter() - started_perf}
             report = _resume_published(report_path, store, inputs, dataset_name, snapshot_id, content_id, params_id)
             return {"report_path": str(report_path), "observation_id": report.observation_id,
                     "source_id": report.source_id, "reused": False, "input_binding": binding,
@@ -311,40 +350,62 @@ def run_probe(selection: str | list[str], output_root: str | Path, *,
                     "total_seconds": perf_counter() - started_perf}
         return _execute(inputs, store, run, dataset_name, mode, sample_percent, evidence_max_chars,
                         id_inputs or [], threads, snapshot_id, content_id, params_id, binding,
-                        sniff_rows, started_perf, started_at, timings)
+                        sniff_rows, started_perf, started_at, timings, progress)
+
+
+@contextmanager
+def _scan_connection(run, threads):
+    with tempfile.TemporaryDirectory(prefix=".probe-duckdb-", dir=run) as temp_dir, duckdb.connect(
+        config={"threads": threads, "preserve_insertion_order": False, "temp_directory": temp_dir}
+    ) as connection:
+        connection.execute('SET enable_progress_bar = false')
+        yield connection
 
 
 def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
-             snapshot_id, content_id, params_id, binding, sniff_rows, started_perf, started_at, timings):
+             snapshot_id, content_id, params_id, binding, sniff_rows, started_perf, started_at, timings, progress=None):
     started = started_at
     partitions = []
     stage_started = perf_counter()
-    with duckdb.connect(config={"threads": threads}) as connection:
-        for index, snapshot in enumerate(inputs.snapshots):
-            path = run / f"{snapshot.partition_id}.json"
-            if path.exists():
-                print(f"RESUME {snapshot.partition_id}", file=sys.stderr, flush=True)
-                part = _checkpoint(path, {"content_fingerprint": content_id, "params_fingerprint": params_id},
-                                   snapshot.partition_id)
-            else:
-                print(f"START {snapshot.partition_id}", file=sys.stderr, flush=True)
-                verify_file_snapshots((snapshot,))
-                part = _scan_partition(connection, inputs, index, mode, percent, limit)
-                verify_file_snapshots((snapshot,))
-                _atomic_json(path, {"checkpoint_version": 1, "partition_id": snapshot.partition_id,
-                                    "content_fingerprint": content_id, "params_fingerprint": params_id,
-                                    "engine_version": ENGINE_VERSION, "partition": asdict(part)})
-                print(f"FINISH {snapshot.partition_id} rows={part.rows_profiled}", file=sys.stderr, flush=True)
-            partitions.append(part)
-        timings["partitions"] = perf_counter() - stage_started
-        stage_started = perf_counter()
-        duplicates = check_duplicates(connection, inputs, id_inputs, mode=mode,
-                                      evidence_max_chars=limit) if id_inputs else None
-        timings["id_check"] = perf_counter() - stage_started
+    for index, snapshot in enumerate(inputs.snapshots):
+        if progress:
+            progress(phase="sample" if mode == "sample" else "scan")
+        path = run / f"{snapshot.partition_id}.json"
+        if path.exists():
+            print(f"RESUME {snapshot.partition_id}", file=sys.stderr, flush=True)
+            part = _checkpoint(path, {"content_fingerprint": content_id, "params_fingerprint": params_id},
+                               snapshot.partition_id)
+        else:
+            print(f"START {snapshot.partition_id}", file=sys.stderr, flush=True)
+            verify_file_snapshots((snapshot,))
+            with _scan_connection(run, threads) as connection:
+                if progress:
+                    part = _scan_partition(connection, inputs, index, mode, percent, limit, progress)
+                else:
+                    part = _scan_partition(connection, inputs, index, mode, percent, limit)
+            verify_file_snapshots((snapshot,))
+            _atomic_json(path, {"checkpoint_version": 1, "partition_id": snapshot.partition_id,
+                                "content_fingerprint": content_id, "params_fingerprint": params_id,
+                                "engine_version": ENGINE_VERSION, "partition": asdict(part)})
+            print(f"FINISH {snapshot.partition_id} rows={part.rows_profiled}", file=sys.stderr, flush=True)
+        partitions.append(part)
+        if progress:
+            progress(shards_done=len(partitions), rows_scanned=sum(p.rows_profiled for p in partitions))
+    timings["partitions"] = perf_counter() - stage_started
+    stage_started = perf_counter()
+    if progress:
+        progress(phase="id_check")
+    duplicates = None
+    if id_inputs:
+        with _scan_connection(run, threads) as connection:
+            duplicates = check_duplicates(connection, inputs, id_inputs, mode=mode, evidence_max_chars=limit)
+    timings["id_check"] = perf_counter() - stage_started
     verify_file_snapshots(inputs.snapshots)
+    if progress:
+        progress(phase="finalize")
     stage_started = perf_counter()
     sources = [SourceFile(s.partition_id, s.path, s.size_bytes, s.mtime_ns,
-                          "sha256:" + s.content_identity, asdict(parser))
+                          ("snapshot:" + s.edge_sha256 if mode == "sample" else "sha256:" + s.content_identity), asdict(parser))
                for s, parser in zip(inputs.snapshots, inputs.parsers, strict=True)]
     scan = ScanInfo(mode, sum(p.rows_profiled for p in partitions), ENGINE_VERSION, duckdb.__version__,
                     sample_percent=percent if mode == "sample" else None, evidence_max_chars=limit,
@@ -359,17 +420,19 @@ def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
     if errors:
         raise ValueError("; ".join(errors))
     timings["merge_and_validate"] = perf_counter() - stage_started
-    source = _source(inputs, name, snapshot_id, content_id)
     stage_started = perf_counter()
-    canonical = store.register_dataset(source)
+    if mode == "full":
+        source = _source(inputs, name, snapshot_id, content_id)
+        canonical = store.register_dataset(source)
+        report.source_id = canonical.source_id
     timings["register_dataset"] = perf_counter() - stage_started
-    report.source_id = canonical.source_id
     path = run / "probe_report.json"
     report.scan.attempt_seconds = perf_counter() - started_perf
     report.scan.finished_at = _now().isoformat()
     payload = report.to_dict()
     _atomic_json(path, payload)
-    _save_observation(store, _observation(report, content_id, params_id, path, payload), content_id)
+    if mode == "full":
+        _save_observation(store, _observation(report, content_id, params_id, path, payload), content_id)
     publish_seconds = perf_counter() - stage_started
     total_seconds = perf_counter() - started_perf
     return {"report_path": str(path), "observation_id": report.observation_id,
