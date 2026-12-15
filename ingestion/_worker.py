@@ -6,10 +6,10 @@ from pathlib import Path
 
 from .dispatch import receive, run_lock
 from .metadata_store import MetadataStore
-from .models import Connection, Control
+from .models import Connection, Control, Target
 from .pipeline import Pipeline
 from .run_control import RunControl
-from .targets.mongo import MongoAdapter
+from .targets.router import adapter_for
 
 
 def main():
@@ -22,7 +22,8 @@ def main():
     with run_lock(root, args.run_id):
         store = MetadataStore(Control(**data["control"]))
         control = RunControl(store, args.run_id)
-        adapter = MongoAdapter(store.known_target)
+        plan = store.get_plan(control.plan_id)
+        adapter = adapter_for(Target.from_identity(plan.payload["target_identity"]), store.known_target)
         Pipeline(control, root, adapter, Connection.direct(data["target"])).execute(args.request_id)
 
 

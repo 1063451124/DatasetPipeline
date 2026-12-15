@@ -1,0 +1,268 @@
+===== Offline build | PIP_NO_INDEX=1 python -m build --wheel --no-isolation =====
+running egg_info
+creating dataset_pipeline_probe.egg-info
+writing dataset_pipeline_probe.egg-info/PKG-INFO
+writing dependency_links to dataset_pipeline_probe.egg-info/dependency_links.txt
+writing requirements to dataset_pipeline_probe.egg-info/requires.txt
+writing top-level names to dataset_pipeline_probe.egg-info/top_level.txt
+writing manifest file 'dataset_pipeline_probe.egg-info/SOURCES.txt'
+reading manifest file 'dataset_pipeline_probe.egg-info/SOURCES.txt'
+writing manifest file 'dataset_pipeline_probe.egg-info/SOURCES.txt'
+running bdist_wheel
+running build
+running build_py
+creating build/lib/dataset_catalog
+copying dataset_catalog/duckdb_store.py -> build/lib/dataset_catalog
+copying dataset_catalog/models.py -> build/lib/dataset_catalog
+copying dataset_catalog/postgres_store.py -> build/lib/dataset_catalog
+copying dataset_catalog/_store_common.py -> build/lib/dataset_catalog
+copying dataset_catalog/__init__.py -> build/lib/dataset_catalog
+creating build/lib/ingestion
+copying ingestion/dispatch.py -> build/lib/ingestion
+copying ingestion/functions.py -> build/lib/ingestion
+copying ingestion/metadata_store.py -> build/lib/ingestion
+copying ingestion/models.py -> build/lib/ingestion
+copying ingestion/nested.py -> build/lib/ingestion
+copying ingestion/pipeline.py -> build/lib/ingestion
+copying ingestion/probe_adapter.py -> build/lib/ingestion
+copying ingestion/readers.py -> build/lib/ingestion
+copying ingestion/rejects.py -> build/lib/ingestion
+copying ingestion/review.py -> build/lib/ingestion
+copying ingestion/run_control.py -> build/lib/ingestion
+copying ingestion/service.py -> build/lib/ingestion
+copying ingestion/state.py -> build/lib/ingestion
+copying ingestion/temporal.py -> build/lib/ingestion
+copying ingestion/transform.py -> build/lib/ingestion
+copying ingestion/ui_notebook.py -> build/lib/ingestion
+copying ingestion/_worker.py -> build/lib/ingestion
+copying ingestion/__init__.py -> build/lib/ingestion
+creating build/lib/schema_probe
+copying schema_probe/array_types.py -> build/lib/schema_probe
+copying schema_probe/export_xlsx.py -> build/lib/schema_probe
+copying schema_probe/id_check.py -> build/lib/schema_probe
+copying schema_probe/inference.py -> build/lib/schema_probe
+copying schema_probe/inputs.py -> build/lib/schema_probe
+copying schema_probe/models.py -> build/lib/schema_probe
+copying schema_probe/notebook.py -> build/lib/schema_probe
+copying schema_probe/runner.py -> build/lib/schema_probe
+copying schema_probe/source.py -> build/lib/schema_probe
+copying schema_probe/task.py -> build/lib/schema_probe
+copying schema_probe/validation.py -> build/lib/schema_probe
+copying schema_probe/__init__.py -> build/lib/schema_probe
+copying schema_probe/__main__.py -> build/lib/schema_probe
+creating build/lib/ingestion/targets
+copying ingestion/targets/bson_values.py -> build/lib/ingestion/targets
+copying ingestion/targets/common.py -> build/lib/ingestion/targets
+copying ingestion/targets/mongo.py -> build/lib/ingestion/targets
+copying ingestion/targets/mongo_write.py -> build/lib/ingestion/targets
+copying ingestion/targets/postgres.py -> build/lib/ingestion/targets
+copying ingestion/targets/postgres_values.py -> build/lib/ingestion/targets
+copying ingestion/targets/postgres_write.py -> build/lib/ingestion/targets
+copying ingestion/targets/router.py -> build/lib/ingestion/targets
+copying ingestion/targets/__init__.py -> build/lib/ingestion/targets
+creating build/lib/schema_probe/profilers
+copying schema_probe/profilers/common.py -> build/lib/schema_probe/profilers
+copying schema_probe/profilers/csv.py -> build/lib/schema_probe/profilers
+copying schema_probe/profilers/csv_arrays.py -> build/lib/schema_probe/profilers
+copying schema_probe/profilers/csv_basic.py -> build/lib/schema_probe/profilers
+copying schema_probe/profilers/csv_numeric.py -> build/lib/schema_probe/profilers
+copying schema_probe/profilers/nested.py -> build/lib/schema_probe/profilers
+copying schema_probe/profilers/parquet.py -> build/lib/schema_probe/profilers
+copying schema_probe/profilers/__init__.py -> build/lib/schema_probe/profilers
+running egg_info
+writing dataset_pipeline_probe.egg-info/PKG-INFO
+writing dependency_links to dataset_pipeline_probe.egg-info/dependency_links.txt
+writing requirements to dataset_pipeline_probe.egg-info/requires.txt
+writing top-level names to dataset_pipeline_probe.egg-info/top_level.txt
+reading manifest file 'dataset_pipeline_probe.egg-info/SOURCES.txt'
+writing manifest file 'dataset_pipeline_probe.egg-info/SOURCES.txt'
+installing to build/bdist.linux-x86_64/wheel
+running install
+running install_lib
+creating build/bdist.linux-x86_64/wheel
+creating build/bdist.linux-x86_64/wheel/dataset_catalog
+copying build/lib/dataset_catalog/duckdb_store.py -> build/bdist.linux-x86_64/wheel/./dataset_catalog
+copying build/lib/dataset_catalog/models.py -> build/bdist.linux-x86_64/wheel/./dataset_catalog
+copying build/lib/dataset_catalog/postgres_store.py -> build/bdist.linux-x86_64/wheel/./dataset_catalog
+copying build/lib/dataset_catalog/_store_common.py -> build/bdist.linux-x86_64/wheel/./dataset_catalog
+copying build/lib/dataset_catalog/__init__.py -> build/bdist.linux-x86_64/wheel/./dataset_catalog
+creating build/bdist.linux-x86_64/wheel/ingestion
+copying build/lib/ingestion/dispatch.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/functions.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/metadata_store.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/models.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/nested.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/pipeline.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/probe_adapter.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/readers.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/rejects.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/review.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/run_control.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/service.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/state.py -> build/bdist.linux-x86_64/wheel/./ingestion
+creating build/bdist.linux-x86_64/wheel/ingestion/targets
+copying build/lib/ingestion/targets/bson_values.py -> build/bdist.linux-x86_64/wheel/./ingestion/targets
+copying build/lib/ingestion/targets/common.py -> build/bdist.linux-x86_64/wheel/./ingestion/targets
+copying build/lib/ingestion/targets/mongo.py -> build/bdist.linux-x86_64/wheel/./ingestion/targets
+copying build/lib/ingestion/targets/mongo_write.py -> build/bdist.linux-x86_64/wheel/./ingestion/targets
+copying build/lib/ingestion/targets/postgres.py -> build/bdist.linux-x86_64/wheel/./ingestion/targets
+copying build/lib/ingestion/targets/postgres_values.py -> build/bdist.linux-x86_64/wheel/./ingestion/targets
+copying build/lib/ingestion/targets/postgres_write.py -> build/bdist.linux-x86_64/wheel/./ingestion/targets
+copying build/lib/ingestion/targets/router.py -> build/bdist.linux-x86_64/wheel/./ingestion/targets
+copying build/lib/ingestion/targets/__init__.py -> build/bdist.linux-x86_64/wheel/./ingestion/targets
+copying build/lib/ingestion/temporal.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/transform.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/ui_notebook.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/_worker.py -> build/bdist.linux-x86_64/wheel/./ingestion
+copying build/lib/ingestion/__init__.py -> build/bdist.linux-x86_64/wheel/./ingestion
+creating build/bdist.linux-x86_64/wheel/schema_probe
+copying build/lib/schema_probe/array_types.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/export_xlsx.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/id_check.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/inference.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/inputs.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/models.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/notebook.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+creating build/bdist.linux-x86_64/wheel/schema_probe/profilers
+copying build/lib/schema_probe/profilers/common.py -> build/bdist.linux-x86_64/wheel/./schema_probe/profilers
+copying build/lib/schema_probe/profilers/csv.py -> build/bdist.linux-x86_64/wheel/./schema_probe/profilers
+copying build/lib/schema_probe/profilers/csv_arrays.py -> build/bdist.linux-x86_64/wheel/./schema_probe/profilers
+copying build/lib/schema_probe/profilers/csv_basic.py -> build/bdist.linux-x86_64/wheel/./schema_probe/profilers
+copying build/lib/schema_probe/profilers/csv_numeric.py -> build/bdist.linux-x86_64/wheel/./schema_probe/profilers
+copying build/lib/schema_probe/profilers/nested.py -> build/bdist.linux-x86_64/wheel/./schema_probe/profilers
+copying build/lib/schema_probe/profilers/parquet.py -> build/bdist.linux-x86_64/wheel/./schema_probe/profilers
+copying build/lib/schema_probe/profilers/__init__.py -> build/bdist.linux-x86_64/wheel/./schema_probe/profilers
+copying build/lib/schema_probe/runner.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/source.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/task.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/validation.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/__init__.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+copying build/lib/schema_probe/__main__.py -> build/bdist.linux-x86_64/wheel/./schema_probe
+running install_egg_info
+Copying dataset_pipeline_probe.egg-info to build/bdist.linux-x86_64/wheel/./dataset_pipeline_probe-3.1.1-py3.10.egg-info
+running install_scripts
+creating build/bdist.linux-x86_64/wheel/dataset_pipeline_probe-3.1.1.dist-info/WHEEL
+creating '<workspace>/wheel_tmp/dist/.tmp-wl432myv/dataset_pipeline_probe-3.1.1-py3-none-any.whl' and adding 'build/bdist.linux-x86_64/wheel' to it
+adding 'dataset_catalog/__init__.py'
+adding 'dataset_catalog/_store_common.py'
+adding 'dataset_catalog/duckdb_store.py'
+adding 'dataset_catalog/models.py'
+adding 'dataset_catalog/postgres_store.py'
+adding 'ingestion/__init__.py'
+adding 'ingestion/_worker.py'
+adding 'ingestion/dispatch.py'
+adding 'ingestion/functions.py'
+adding 'ingestion/metadata_store.py'
+adding 'ingestion/models.py'
+adding 'ingestion/nested.py'
+adding 'ingestion/pipeline.py'
+adding 'ingestion/probe_adapter.py'
+adding 'ingestion/readers.py'
+adding 'ingestion/rejects.py'
+adding 'ingestion/review.py'
+adding 'ingestion/run_control.py'
+adding 'ingestion/service.py'
+adding 'ingestion/state.py'
+adding 'ingestion/temporal.py'
+adding 'ingestion/transform.py'
+adding 'ingestion/ui_notebook.py'
+adding 'ingestion/targets/__init__.py'
+adding 'ingestion/targets/bson_values.py'
+adding 'ingestion/targets/common.py'
+adding 'ingestion/targets/mongo.py'
+adding 'ingestion/targets/mongo_write.py'
+adding 'ingestion/targets/postgres.py'
+adding 'ingestion/targets/postgres_values.py'
+adding 'ingestion/targets/postgres_write.py'
+adding 'ingestion/targets/router.py'
+adding 'schema_probe/__init__.py'
+adding 'schema_probe/__main__.py'
+adding 'schema_probe/array_types.py'
+adding 'schema_probe/export_xlsx.py'
+adding 'schema_probe/id_check.py'
+adding 'schema_probe/inference.py'
+adding 'schema_probe/inputs.py'
+adding 'schema_probe/models.py'
+adding 'schema_probe/notebook.py'
+adding 'schema_probe/runner.py'
+adding 'schema_probe/source.py'
+adding 'schema_probe/task.py'
+adding 'schema_probe/validation.py'
+adding 'schema_probe/profilers/__init__.py'
+adding 'schema_probe/profilers/common.py'
+adding 'schema_probe/profilers/csv.py'
+adding 'schema_probe/profilers/csv_arrays.py'
+adding 'schema_probe/profilers/csv_basic.py'
+adding 'schema_probe/profilers/csv_numeric.py'
+adding 'schema_probe/profilers/nested.py'
+adding 'schema_probe/profilers/parquet.py'
+adding 'dataset_pipeline_probe-3.1.1.dist-info/METADATA'
+adding 'dataset_pipeline_probe-3.1.1.dist-info/WHEEL'
+adding 'dataset_pipeline_probe-3.1.1.dist-info/top_level.txt'
+adding 'dataset_pipeline_probe-3.1.1.dist-info/RECORD'
+removing build/bdist.linux-x86_64/wheel
+Successfully built dataset_pipeline_probe-3.1.1-py3-none-any.whl
+* Getting build dependencies for wheel...
+* Building wheel...
+warning: build_py: byte-compiling is disabled, skipping.
+
+warning: install_lib: byte-compiling is disabled, skipping.
+
+===== Clean environment | pip install --no-index --find-links =====
+Looking in links: <devenv>/wheelhouse
+Processing <workspace>/wheel_tmp/dist/dataset_pipeline_probe-3.1.1-py3-none-any.whl (from dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/duckdb-1.5.6-cp310-cp310-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl (from dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/pytz-2026.6-py2.py3-none-any.whl (from dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/openpyxl-3.1.5-py2.py3-none-any.whl (from dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/filelock-4.1.0-py3-none-any.whl (from dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/psycopg-3.3.10-py3-none-any.whl (from psycopg[binary]<4,>=3.2->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/pyarrow-25.0.1-cp310-cp310-manylinux_2_28_x86_64.whl (from dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/pymongo-4.18.3-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/ipywidgets-8.1.9-py3-none-any.whl (from dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/rdkit-2026.9.2-cp310-cp310-manylinux_2_28_x86_64.whl (from dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/typing_extensions-4.16.0-py3-none-any.whl (from psycopg<4,>=3.2->psycopg[binary]<4,>=3.2->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/psycopg_binary-3.3.10-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from psycopg[binary]<4,>=3.2->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/dnspython-2.8.0-py3-none-any.whl (from pymongo>=4->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/comm-0.2.3-py3-none-any.whl (from ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/ipython-8.39.0-py3-none-any.whl (from ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/traitlets-5.16.1-py3-none-any.whl (from ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/widgetsnbextension-4.0.16-py3-none-any.whl (from ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/jupyterlab_widgets-3.0.17-py3-none-any.whl (from ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/decorator-5.3.2-py3-none-any.whl (from ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/exceptiongroup-1.3.2-py3-none-any.whl (from ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/jedi-0.20.2-py2.py3-none-any.whl (from ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/matplotlib_inline-0.2.2-py3-none-any.whl (from ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/pexpect-4.9.0-py2.py3-none-any.whl (from ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/prompt_toolkit-3.0.53-py3-none-any.whl (from ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/pygments-2.21.0-py3-none-any.whl (from ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/stack_data-0.6.3-py3-none-any.whl (from ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/wcwidth-0.9.6-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from prompt_toolkit<3.1.0,>=3.0.41->ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/parso-0.8.8-py2.py3-none-any.whl (from jedi>=0.16->ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/ptyprocess-0.7.0-py2.py3-none-any.whl (from pexpect>4.3->ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/et_xmlfile-2.0.0-py3-none-any.whl (from openpyxl->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/numpy-2.2.6-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from rdkit->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/pillow-12.3.0-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl (from rdkit->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/executing-2.3.0-py3-none-any.whl (from stack_data->ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/asttokens-3.0.2-py3-none-any.whl (from stack_data->ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Processing <devenv>/wheelhouse/pure_eval-0.2.4-py3-none-any.whl (from stack_data->ipython>=6.1.0->ipywidgets->dataset-pipeline-probe==3.1.1->dataset-pipeline-probe==3.1.1)
+Installing collected packages: pytz, pure-eval, ptyprocess, widgetsnbextension, wcwidth, typing-extensions, traitlets, pygments, pyarrow, psycopg-binary, Pillow, pexpect, parso, numpy, jupyterlab_widgets, filelock, executing, et-xmlfile, duckdb, dnspython, decorator, comm, asttokens, stack_data, rdkit, pymongo, psycopg, prompt_toolkit, openpyxl, matplotlib-inline, jedi, exceptiongroup, ipython, ipywidgets, dataset-pipeline-probe
+
+Successfully installed Pillow-12.3.0 asttokens-3.0.2 comm-0.2.3 dataset-pipeline-probe-3.1.1 decorator-5.3.2 dnspython-2.8.0 duckdb-1.5.6 et-xmlfile-2.0.0 exceptiongroup-1.3.2 executing-2.3.0 filelock-4.1.0 ipython-8.39.0 ipywidgets-8.1.9 jedi-0.20.2 jupyterlab_widgets-3.0.17 matplotlib-inline-0.2.2 numpy-2.2.6 openpyxl-3.1.5 parso-0.8.8 pexpect-4.9.0 prompt_toolkit-3.0.53 psycopg-3.3.10 psycopg-binary-3.3.10 ptyprocess-0.7.0 pure-eval-0.2.4 pyarrow-25.0.1 pygments-2.21.0 pymongo-4.18.3 pytz-2026.6 rdkit-2026.9.2 stack_data-0.6.3 traitlets-5.16.1 typing-extensions-4.16.0 wcwidth-0.9.6 widgetsnbextension-4.0.16
+
+===== Isolated imports, pip check, lazy driver loading and PostgreSQL settlement | python -I =====
+c770344272971f57d0be834d58707c45cd0934cb21e19cc9f8083b900ddfba0b  dataset_pipeline_probe-3.1.1-py3-none-any.whl
+No broken requirements found.
+wheel members (57): dataset_catalog/__init__.py, dataset_catalog/_store_common.py, dataset_catalog/duckdb_store.py, dataset_catalog/models.py, dataset_catalog/postgres_store.py, dataset_pipeline_probe-3.1.1.dist-info/METADATA, dataset_pipeline_probe-3.1.1.dist-info/RECORD, dataset_pipeline_probe-3.1.1.dist-info/WHEEL, dataset_pipeline_probe-3.1.1.dist-info/top_level.txt, ingestion/__init__.py, ingestion/_worker.py, ingestion/dispatch.py, ingestion/functions.py, ingestion/metadata_store.py, ingestion/models.py, ingestion/nested.py, ingestion/pipeline.py, ingestion/probe_adapter.py, ingestion/readers.py, ingestion/rejects.py, ingestion/review.py, ingestion/run_control.py, ingestion/service.py, ingestion/state.py, ingestion/targets/__init__.py, ingestion/targets/bson_values.py, ingestion/targets/common.py, ingestion/targets/mongo.py, ingestion/targets/mongo_write.py, ingestion/targets/postgres.py, ingestion/targets/postgres_values.py, ingestion/targets/postgres_write.py, ingestion/targets/router.py, ingestion/temporal.py, ingestion/transform.py, ingestion/ui_notebook.py, schema_probe/__init__.py, schema_probe/__main__.py, schema_probe/array_types.py, schema_probe/export_xlsx.py, schema_probe/id_check.py, schema_probe/inference.py, schema_probe/inputs.py, schema_probe/models.py, schema_probe/notebook.py, schema_probe/profilers/__init__.py, schema_probe/profilers/common.py, schema_probe/profilers/csv.py, schema_probe/profilers/csv_arrays.py, schema_probe/profilers/csv_basic.py, schema_probe/profilers/csv_numeric.py, schema_probe/profilers/nested.py, schema_probe/profilers/parquet.py, schema_probe/runner.py, schema_probe/source.py, schema_probe/task.py, schema_probe/validation.py
+ingestion lazy import OK
+ingestion <workspace>/wheel_tmp/clean/lib/python3.10/site-packages/ingestion/__init__.py
+schema_probe <workspace>/wheel_tmp/clean/lib/python3.10/site-packages/schema_probe/__init__.py
+dataset_catalog <workspace>/wheel_tmp/clean/lib/python3.10/site-packages/dataset_catalog/__init__.py
+adapter_for(Target.postgres) OK: PostgresAdapter
+paused: RunSummary(run_id='cbd990a17b244fbcb0896a2cd0b6a7de', plan_id='04f18ffd06e64358a51e9fa3e496027b', revision=6, status=<Status.PAUSED: 'paused'>, reason_code='LIMIT', phase='published', read=2, inserted=2, skipped=0, rejected=0, unsettled=5, outstanding=0, unchecked_skipped=0, budget=2, retry_at=None)
+completed: RunSummary(run_id='cbd990a17b244fbcb0896a2cd0b6a7de', plan_id='04f18ffd06e64358a51e9fa3e496027b', revision=12, status=<Status.COMPLETED: 'completed'>, reason_code='WITH_REJECTS', phase='published', read=7, inserted=3, skipped=2, rejected=2, unsettled=0, outstanding=2, unchecked_skipped=0, budget=None, retry_at=None)
+pg_rows: [('A', 1), ('B', 2), ('C', 3)]
+rejects 2 ['partition_id', 'record_index', 'document_id', 'reason_code', 'run_id', 'line_start', 'line_end', 'row_group', 'row_in_group', 'anchor_json', 'document_id_type', 'stage', 'source_column', 'path_json', 'reason', 'raw_excerpt', 'truncated']
+skipped 2 ['partition_id', 'record_index', 'document_id', 'reason_code']
+PR3b offline wheel + python -I + worker subprocess + PostgreSQL settlement PASS
+START part-00001
+FINISH part-00001 rows=7

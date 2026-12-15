@@ -140,6 +140,84 @@ class MongoCase:
         self.col.drop()
 
 
+class PostgresCase:
+    backend = "postgresql"
+
+    def __init__(self, root):
+        import psycopg
+        from psycopg import sql
+
+        self.raw = os.environ["TEST_POSTGRES_TARGET_DSN"]
+        self.client = psycopg.connect(self.raw, autocommit=True)
+        self.schema = "test_" + uuid4().hex
+        self.client.execute(sql.SQL("CREATE SCHEMA {} ").format(sql.Identifier(self.schema)))
+        self.conn = Connection.direct(self.raw)
+        self.target = Target.postgres("ingestion_target", self.schema, "rows")
+        self.root = root
+        self.control = Control.local(root / "metadata.duckdb")
+        self.svc = IngestionService(control=self.control, work_root=root)
+        self.fault = None
+
+    def close(self):
+        from psycopg import sql
+        self.client.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(self.schema)))
+        self.client.close()
+
+    def documents(self):
+        from psycopg import sql
+        if not self.exists():
+            return []
+        cur = self.client.execute(sql.SQL("SELECT * FROM {}.rows ORDER BY _id").format(sql.Identifier(self.schema)))
+        names = [col.name for col in cur.description]
+        return [dict(zip(names, row)) for row in cur]
+
+    def exists(self):
+        return self.client.execute("SELECT to_regclass(%s)", (self.schema + ".rows",)).fetchone()[0] is not None
+
+    def index(self, name, keys):
+        from psycopg import sql
+        fields = sql.SQL(", ").join(sql.SQL("{} {}").format(sql.Identifier(k), sql.SQL("ASC" if d == 1 else "DESC")) for k, d in keys)
+        self.client.execute(sql.SQL("CREATE INDEX {} ON {}.rows ({})").format(sql.Identifier(name), sql.Identifier(self.schema), fields))
+
+    def indexes(self):
+        from ingestion.targets.postgres import PostgresAdapter
+        snap = PostgresAdapter(None).inspect(self.target, self.conn)
+        return {i.name: list(i.keys) for i in snap.indexes}
+
+    def replace_existing(self):
+        from psycopg import sql
+        self.client.execute(sql.SQL("DROP TABLE {}.rows").format(sql.Identifier(self.schema)))
+        self.client.execute(sql.SQL('CREATE TABLE {}.rows (_id text PRIMARY KEY, run_id text NOT NULL, key text, v integer)').format(sql.Identifier(self.schema)))
+
+    def other_endpoint(self):
+        return Connection.direct(os.environ["TEST_POSTGRES_OTHER_DSN"])
+
+    def inject(self, kind):
+        self.fault = kind
+
+    def failpoint(self, mode, **data):
+        assert mode == "off"
+        self.fault = None
+
+    def reference(self, types):
+        from psycopg import sql
+        folder = self.root / "reference"
+        folder.mkdir()
+        legacy = Path(os.environ.get("INGESTION_REFERENCE_ROOT", Path(__file__).resolve().parents[2] / "legacy" / "ingestion")) / "1.3.9"
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(legacy), os.environ.get("INGESTION_REFERENCE_DEPS", "")]),
+                   RUNTIME__DLTHUB_TELEMETRY="false")
+        data = dict(folder=str(folder), legacy=str(legacy), report=str(self.report), types=types,
+                    schema=self.schema, uri=self.raw, version="1.3.9")
+        subprocess.run([sys.executable, Path(__file__).with_name("legacy_postgres_case.py").resolve()],
+                       input=json.dumps(data), cwd=folder, env=env, text=True, check=True, timeout=120)
+        cur = self.client.execute(sql.SQL('SELECT * FROM {}.old ORDER BY _id').format(sql.Identifier(self.schema)))
+        names = [d.name for d in cur.description]
+        old = [{k: v for k, v in zip(names, row) if k not in ("metadata_id", "submission_id")} for row in cur]
+        new = [{k: v for k, v in row.items() if k != "run_id"} for row in self.documents()]
+        assert old == new
+        return json.loads((folder / "reference.json").read_text())
+
+
 class Case:
     def __init__(self, db):
         self.db = db
@@ -185,6 +263,8 @@ class Case:
         return self.r
 
     def execute(self, n=None, *, status="completed", connection=None):
+        if isinstance(self.db, PostgresCase) and self.db.fault not in (None, "none"):
+            return self._execute_pg_fault(n, status)
         request = uuid4().hex
         self.r = self.svc.start_run(
             self.rid,
@@ -201,11 +281,65 @@ class Case:
         assert self.r.status == status, self.svc._store.load_run(self.rid)
         return self.r
 
+    def _execute_pg_fault(self, n, status):
+        from unittest.mock import patch
+        from ingestion import state
+        from ingestion.dispatch import run_lock
+        from ingestion.pipeline import Pipeline
+        from ingestion.run_control import RunControl
+        from ingestion.targets.postgres_write import PostgresWriter
+
+        fault = self.db.fault
+        original = PostgresWriter.write_batch
+        fired = False
+
+        def disconnect(writer):
+            import psycopg
+            with psycopg.connect(self.db.raw, autocommit=True) as killer:
+                assert killer.execute("SELECT pg_terminate_backend(%s)", (writer.conn.info.backend_pid,)).fetchone()[0]
+            writer.conn.execute("SELECT 1")
+
+        def inject(writer, rows, done, *, recover=False):
+            nonlocal fired
+            if fault == "unknown":
+                disconnect(writer)
+            if not fired and not recover:
+                fired = True
+                if fault == "lost":
+                    previous = set(done)
+                    original(writer, rows, done, recover=False)
+                    for position in set(done) - previous:
+                        del done[position]
+                elif fault == "partial":
+                    pending = [i for i in range(len(rows)) if i not in done]
+                    first_new = next((i for i in pending if rows[i].document["_id"] == "C"), pending[0])
+                    excluded = dict(done)
+                    excluded.update({i: None for i in pending if i != first_new})
+                    original(writer, rows, excluded, recover=False)
+                disconnect(writer)
+            return original(writer, rows, done, recover=recover)
+
+        with run_lock(self.root, self.rid), patch.object(PostgresWriter, "write_batch", inject), patch.object(state, "DELAYS", (0, 0, 0, 0, 0)):
+            control = RunControl(self.svc._store, self.rid)
+            request = uuid4().hex
+            control.register(request, control.state.revision, n)
+            control.reload()
+            Pipeline(control, self.root, self.svc._adapter(self.db.target), self.conn).execute(request)
+        self.r = self.svc.get_run(self.rid)
+        assert self.r.status == status, self.svc._store.load_run(self.rid)
+        return self.r
+
     def outcomes(self, kind):
         return self.svc.list_outcomes(self.rid, kind=kind).items
 
 
-@pytest.fixture(params=[MongoCase], ids=["mongodb"])
+def pytest_generate_tests(metafunc):
+    if "target" in metafunc.fixturenames:
+        cases = [MongoCase, PostgresCase] if metafunc.function.__name__.startswith("test_i") else [MongoCase]
+        metafunc.parametrize("target", cases, indirect=True, ids=[c.backend for c in cases])
+
+
+@pytest.fixture
 def target(request, tmp_path):
     db = request.param(tmp_path)
     try:
@@ -296,7 +430,7 @@ def test_i03_recovery(target, fault):
         assert r.read == 2 and r.unsettled == record["pending"]["rows"] == 5
         assert record["stats"]["retries"] == 5
         r = target.execute()
-    assert stats(r) == ([7, 2, 3, 2] if fault == "lost" else [7, 3, 2, 2])
+    assert stats(r) == ([7, 2, 3, 2] if fault == "lost" or fault == "partial" and isinstance(target.db, PostgresCase) else [7, 3, 2, 2])
     assert r.unsettled == 0 and r.outstanding == 2
     assert [(d["_id"], d["v"]) for d in target.db.documents()] == [("A", 1), ("B", 2), ("C", 3)]
     assert [(d["record_index"], d["stage"]) for d in target.outcomes("rejected")] == [
@@ -304,7 +438,8 @@ def test_i03_recovery(target, fault):
         (7, "transform"),
     ]
     if fault == "lost":
-        assert [d["reason_code"] for d in target.outcomes("skipped")].count("RECOVERED_EQUAL") == 2
+        recovered = [d["reason_code"] for d in target.outcomes("skipped")].count("RECOVERED_EQUAL")
+        assert recovered == (3 if isinstance(target.db, PostgresCase) else 2)
 
 
 def test_i04_evolution(target):
