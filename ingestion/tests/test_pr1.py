@@ -391,7 +391,10 @@ def test_p05_snapshot_only_and_drift(scene, tmp_path):
     d = draft_for(svc, full)
     raw = IngestionService(control=Control.local(db), work_root=tmp_path)
     with pytest.raises(NotImplementedError):
+        raw.check_target(replace(d, target=Target("duckdb", "test", "t")), connection=CONN)
+    with pytest.raises(RuntimeError, match="PG_COMMAND") as exc_info:
         raw.check_target(d, connection=CONN)
+    assert CONN.value not in str(exc_info.value)
     # Only the indexed projection is under review in this scenario.
     d.fields[0]["write"] = d.fields[2]["write"] = False
     d.indexes = [{"name": "idx", "keys": [["plan_id", -1]]}]

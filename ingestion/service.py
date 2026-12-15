@@ -103,11 +103,9 @@ class IngestionService:
         return connection
 
     def _adapter(self, target: Target) -> TargetAdapter:
-        if target.backend == "mongodb":
-            from .targets.mongo import MongoAdapter
+        from .targets.router import adapter_for
 
-            return MongoAdapter(self._store.known_target)
-        raise NotImplementedError("Unsupported business backend")
+        return adapter_for(target, self._store.known_target)
 
     def inspect_probe(self, report_path, *, input_binding=None, overrides=None) -> Inspection:
         return probe_adapter.inspect_probe(
@@ -187,7 +185,12 @@ class IngestionService:
         return review.export_plan(self.get_plan(plan_id), path)
 
     def create_run(self, plan_id, *, request_id, options=None) -> RunSummary:
-        return self._store.create_run(plan_id, request_id=request_id, options=options)
+        plan = self.get_plan(plan_id)
+        adapter = self._adapter(Target.from_identity(plan.payload["target_identity"]))
+        return self._store.create_run(
+            plan_id, request_id=request_id, options=options,
+            document_limit=getattr(adapter, "document_limit", None),
+        )
 
     def get_run(self, run_id) -> RunSummary:
         return self._store.get_run(run_id)

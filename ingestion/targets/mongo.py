@@ -39,6 +39,8 @@ def _index(spec):
 
 
 class MongoAdapter:
+    document_limit = 16 << 20
+
     def __init__(self, known_target):
         self.known_target = known_target
 

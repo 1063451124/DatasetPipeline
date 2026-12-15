@@ -191,7 +191,7 @@ class MetadataStore:
                 raise ValueError("Approval request conflict")
         return saved
 
-    def create_run(self, plan_id, *, request_id, options=None):
+    def create_run(self, plan_id, *, request_id, options=None, document_limit=None):
         parts = self.get_plan(plan_id).payload["source_binding"]["partitions"]
         options = {} if options is None else dict(options)
         if not isinstance(request_id, str) or not request_id.strip():
@@ -204,8 +204,10 @@ class MetadataStore:
         options.setdefault("package_rows", 4096)
         options.setdefault("max_bytes", 32 << 20)
         options.setdefault("max_document_bytes", 8 << 20)
-        if options["max_document_bytes"] > min(options["max_bytes"], 16 << 20):
-            raise ValueError("Invalid BSON document budget")
+        if options["max_document_bytes"] > options["max_bytes"] or (
+            document_limit is not None and options["max_document_bytes"] > document_limit
+        ):
+            raise ValueError("Invalid document budget")
         options.update(expected=sum(p["expected_rows"] for p in parts), format_version=2)
         cursor = {"partition_id": parts[0]["partition_id"], "record_index": 1}
         with self._session(write=True) as q:
