@@ -158,16 +158,16 @@ def _materialize(batch, columns):
 
 class SourceReader:
     @classmethod
-    def open(cls, binding, cursor=None, projection=None, *, batch_size=65536):
+    def open(cls, binding, cursor=None, projection=None, *, batch_size=65536, selection=None, anchors=None):
         reader = cls()
         try:
-            reader._open(binding, cursor or {}, projection, batch_size)
+            reader._open(binding, cursor or {}, projection, batch_size, selection, anchors)
         except BaseException:
             reader.close()
             raise
         return reader
 
-    def _open(self, binding, cursor, projection, batch_size):
+    def _open(self, binding, cursor, projection, batch_size, selection=None, anchors=None):
         self.binding = binding
         self.pid = binding["partition_id"]
         self.expected = binding["expected_rows"]
@@ -188,6 +188,19 @@ class SourceReader:
             raise SourceError("Invalid reader cursor or batch size")
         if self.expected is not None and self.next_record > self.expected + 1:
             raise SourceError("Past expected EOF")
+        self._targets = None
+        self._target_idx = 0
+        self._anchors = anchors or ()
+        if selection is not None:
+            sel = list(selection)
+            prev = 0
+            for idx in sel:
+                if type(idx) is not int or idx <= prev or (self.expected is not None and idx > self.expected):
+                    raise SourceError("Invalid repair selection")
+                prev = idx
+            self._targets = [idx for idx in sel if idx >= self.next_record]
+            if self._targets:
+                self.next_record = self._targets[0]
         self.eof = False
         self.anchors = []
         self.path = Path(binding["path"])
@@ -219,6 +232,41 @@ class SourceReader:
         self.indices = [(i, name) for i, name in enumerate(self.fields) if name in self.columns]
         self.runtime = sys.implementation.cache_tag
         start = self.stream.tell()
+        if self._targets is not None:
+            self._csv_pos = 1
+            if not self._targets:
+                self.eof = True
+                return
+            candidates = []
+            if "cookie" in cursor:
+                candidates.append(cursor)
+            for a in self._anchors:
+                if isinstance(a, dict) and "cookie" in a and a.get("record_index", 0) <= self._targets[0]:
+                    candidates.append(a)
+            for candidate in sorted(candidates, key=lambda c: c.get("record_index", 0), reverse=True):
+                if candidate.get("runtime") != self.runtime:
+                    continue
+                try:
+                    cookie = int(candidate["cookie"])
+                    line = candidate["physical_line"]
+                    srec = candidate.get("stream_record", candidate.get("record_index", 1))
+                    if (
+                        cookie < start
+                        or type(line) is not int
+                        or type(srec) is not int
+                        or srec < 1
+                        or srec > self._targets[0]
+                    ):
+                        raise ValueError
+                    self.stream.seek(cookie)
+                except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                    self.stream.seek(start)
+                else:
+                    self.reader = _CSV(self.stream, self.parser, self.record_limit)
+                    self.base_line = line
+                    self._csv_pos = srec
+                    break
+            return
         if self.next_record > 1 and cursor.get("runtime") == self.runtime:
             try:
                 cookie = int(cursor["cookie"])
@@ -246,7 +294,44 @@ class SourceReader:
             if values or len(self.fields) == 1:
                 return first, values or [""]
 
+    def _read_csv_selected(self, limit):
+        rows = []
+        self.anchors = [self.cursor]
+        while not self.eof and len(rows) < limit:
+            target = self._targets[self._target_idx]
+            while self._csv_pos < target:
+                if self._csv_record() is None:
+                    raise SourceError("Early EOF")
+                self._csv_pos += 1
+            record = self._csv_record()
+            if record is None:
+                raise SourceError("Early EOF")
+            first, raw = record
+            pos = SourcePos(self.pid, target)
+            error = "COLUMN_COUNT" if len(raw) != len(self.fields) else None
+            values = {name: raw[i] for i, name in self.indices if i < len(raw)}
+            rows.append(
+                SourceRow(
+                    pos,
+                    values,
+                    first,
+                    self.base_line + self.reader.line_num,
+                    error=error,
+                    raw_fields=tuple(raw) if error else None,
+                )
+            )
+            self._csv_pos += 1
+            self._target_idx += 1
+            if self._target_idx == len(self._targets):
+                self.eof = True
+                self.next_record = self._targets[-1] + 1
+            else:
+                self.next_record = self._targets[self._target_idx]
+        return rows
+
     def _read_csv(self, limit):
+        if self._targets is not None:
+            return self._read_csv_selected(limit)
         rows = []
         self.anchors = [self.cursor]
         while len(rows) < limit:
@@ -291,6 +376,32 @@ class SourceReader:
         if self.expected is not None and meta.num_rows != self.expected:
             raise SourceError("Parquet footer count mismatch")
         self.sizes = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
+        self.batch_size = batch_size
+        self.batches = None
+        self.buffer = None
+        self._buffer_start_rec = None
+        self._batch_cursor_rec = None
+        if self._targets is not None:
+            self._group_starts = []
+            start_rec = 1
+            for sz in self.sizes:
+                self._group_starts.append(start_rec)
+                start_rec += sz
+            if not self._targets:
+                self.group = len(self.sizes)
+                self.offset = 0
+                self.eof = True
+                return
+            self.group = 0
+            self.offset = self._targets[0] - 1
+            self._normalize_group()
+            if (
+                cursor.get("row_group", self.group) != self.group
+                or cursor.get("row_in_group", self.offset) != self.offset
+                or self.next_record > meta.num_rows + 1
+            ):
+                raise SourceError("Parquet cursor mismatch")
+            return
         self.group = 0
         self.offset = self.next_record - 1
         self._normalize_group()
@@ -300,9 +411,6 @@ class SourceReader:
             or self.next_record > meta.num_rows + 1
         ):
             raise SourceError("Parquet cursor mismatch")
-        self.batch_size = batch_size
-        self.batches = None
-        self.buffer = None
 
     def _normalize_group(self):
         while self.group < len(self.sizes) and self.offset >= self.sizes[self.group]:
@@ -323,7 +431,77 @@ class SourceReader:
             skip -= batch.num_rows
         raise SourceError("Early Parquet EOF")
 
+    def _read_parquet_selected(self, limit):
+        rows = []
+        while not self.eof and len(rows) < limit:
+            target = self._targets[self._target_idx]
+            while self.group < len(self.sizes) and target >= self._group_starts[self.group] + self.sizes[self.group]:
+                self.group += 1
+                self.batches = None
+                self.buffer = None
+            if self.group >= len(self.sizes):
+                raise SourceError("Early Parquet EOF")
+            if self.buffer is None:
+                if self.batches is None:
+                    self.batches = self.file.iter_batches(
+                        row_groups=[self.group], columns=self.columns, batch_size=self.batch_size, use_threads=False
+                    )
+                    self._batch_cursor_rec = self._group_starts[self.group]
+                for batch in self.batches:
+                    b_start = self._batch_cursor_rec
+                    b_end = b_start + batch.num_rows
+                    self._batch_cursor_rec = b_end
+                    if target < b_end:
+                        self.buffer = batch
+                        self._buffer_start_rec = b_start
+                        break
+                if self.buffer is None:
+                    raise SourceError("Early Parquet EOF")
+            b_start = self._buffer_start_rec
+            b_end = b_start + self.buffer.num_rows
+            chunk_targets = []
+            idx = self._target_idx
+            while idx < len(self._targets) and len(rows) + len(chunk_targets) < limit and self._targets[idx] < b_end:
+                chunk_targets.append(self._targets[idx])
+                idx += 1
+            if self.columns:
+                sub = self.buffer.take([t - b_start for t in chunk_targets])
+                materialized = _materialize(sub, self.columns)
+            else:
+                materialized = ({} for _ in chunk_targets)
+            group_start = self._group_starts[self.group]
+            for t, values in zip(chunk_targets, materialized):
+                rows.append(
+                    SourceRow(
+                        SourcePos(self.pid, t),
+                        values,
+                        row_group=self.group,
+                        row_in_group=t - group_start,
+                    )
+                )
+            self._target_idx = idx
+            if self._target_idx == len(self._targets):
+                self.eof = True
+                self.next_record = self._targets[-1] + 1
+                self.group = len(self.sizes)
+                self.offset = 0
+                self.batches = self.buffer = None
+            else:
+                nxt = self._targets[self._target_idx]
+                self.next_record = nxt
+                if nxt >= b_end:
+                    self.buffer = None
+                while self.group < len(self.sizes) and nxt >= self._group_starts[self.group] + self.sizes[self.group]:
+                    self.group += 1
+                    self.batches = None
+                    self.buffer = None
+                if self.group < len(self.sizes):
+                    self.offset = nxt - self._group_starts[self.group]
+        return rows
+
     def _read_parquet(self, limit):
+        if self._targets is not None:
+            return self._read_parquet_selected(limit)
         rows = []
         while not self.eof and len(rows) < limit:
             if self.buffer is None or not self.buffer.num_rows:
@@ -356,6 +534,8 @@ class SourceReader:
                 physical_line=self.base_line + self.reader.line_num,
                 runtime=self.runtime,
             )
+            if self._targets is not None:
+                state["stream_record"] = self._csv_pos
         else:
             state.update(row_group=self.group, row_in_group=self.offset)
         return state
@@ -371,7 +551,7 @@ class SourceReader:
                 rows = self._read_csv(limit)
         else:
             rows = self._read_parquet(limit)
-        if self.eof and self.expected is not None and self.next_record != self.expected + 1:
+        if self._targets is None and self.eof and self.expected is not None and self.next_record != self.expected + 1:
             raise SourceError("Early EOF")
         self._verify()
         return rows

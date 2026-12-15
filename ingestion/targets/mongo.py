@@ -140,13 +140,22 @@ class MongoAdapter:
         )
 
     @contextmanager
-    def bind(self, connection, rules, options, recorded=None, *, apply=False, checkpoint=None):
+    def bind(self, connection, rules, options, recorded=None, *, apply=False, checkpoint=None, read_only=False):
         identity = rules["target_identity"]
         target = Target.from_identity(identity)
         with self._connect(target, connection) as session:
             col, instance, hello = session
             if instance != identity["instance"]:
                 raise ValueError("INSTANCE_CHANGED")
+            if read_only:
+                snap = self._snapshot(target, *session)
+                expected_oid = (recorded or {}).get("object_id") or rules["approved_changes"]["before"]["object_id"]
+                if not snap.object_id or (expected_oid and snap.object_id != expected_oid) or snap.blockers:
+                    raise ValueError("STRUCTURE_CHANGED")
+                yield OrderedWriter(
+                    col, Projection(rules, snap.wire_version >= 13), rules["policies"], hello, options
+                )
+                return
             if options["max_document_bytes"] > hello["maxBsonObjectSize"]:
                 raise ValueError("DOCUMENT_LIMIT")
             snap = self._apply(target, session, rules["approved_changes"], recorded, apply, checkpoint)

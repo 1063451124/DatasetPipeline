@@ -68,7 +68,7 @@ def position(row):
 
 
 class Outcomes:
-    def __init__(self, root, run_id, rules):
+    def __init__(self, root, run_id, rules, *, selection=None):
         self.root = root / "runs" / run_id
         self.run_id = run_id
         self.integer = rules["id_rule"]["type"] == "integer"
@@ -79,12 +79,31 @@ class Outcomes:
             self.parts[p["partition_id"]] = i
             self.offsets[i] = offset
             offset += p["expected_rows"]
+        self._selection = list(selection) if selection is not None else None
+        self._ordinal_map = None
         self.sources = {
             tuple(r["path"]): r.get("source")
             for r in rules["fields"] + rules["derived"]
             if r.get("write", True)
         }
         self.sources[("_id",)] = rules["id_rule"].get("source")
+
+    def _ordinals(self):
+        if self._ordinal_map is not None:
+            return self._ordinal_map
+        if self._selection is None:
+            path = self.root / "selection.parquet"
+            if not path.exists():
+                return None
+            import pyarrow.parquet as pq
+
+            table = pq.read_table(path, columns=["partition_id", "record_index"])
+            self._selection = [
+                SourcePos(pid, idx)
+                for pid, idx in zip(table.column(0).to_pylist(), table.column(1).to_pylist())
+            ]
+        self._ordinal_map = {pos: i for i, pos in enumerate(self._selection, 1)}
+        return self._ordinal_map
 
     def row(self, outcome, anchor):
         result = outcome.result
@@ -113,7 +132,7 @@ class Outcomes:
             stage=outcome.kind,
             source_column=name,
             path_json=canonical(path),
-            reason=outcome.code,
+            reason=outcome.detail or outcome.code,
             raw_excerpt=raw[:1024],
             truncated=len(raw) > 1024,
         )
@@ -144,6 +163,7 @@ class Outcomes:
     def _stream(self, kind, watermark, writer):
         import pyarrow.parquet as pq
 
+        ordinals = self._ordinals()
         previous = None
         for path in sorted((self.root / "parts" / kind).glob("*.parquet")):
             start, end, part = map(int, path.stem.split("-"))
@@ -155,13 +175,25 @@ class Outcomes:
                 for batch in f.iter_batches(batch_size=4096):
                     writer.write_batch(batch)
                     for pid, index in zip(batch.column(0).to_pylist(), batch.column(1).to_pylist()):
+                        spos = SourcePos(pid, index)
                         pos = (self.parts[pid], index)
-                        if (
-                            part != pos[0]
-                            or previous is not None
-                            and previous >= pos
-                            or not start < self.offsets[part] + index <= end
-                        ):
+                        if ordinals is not None:
+                            ordinal = ordinals.get(spos)
+                            bad = (
+                                ordinal is None
+                                or part != pos[0]
+                                or previous is not None
+                                and previous >= pos
+                                or not start < ordinal <= end
+                            )
+                        else:
+                            bad = (
+                                part != pos[0]
+                                or previous is not None
+                                and previous >= pos
+                                or not start < self.offsets[part] + index <= end
+                            )
+                        if bad:
                             raise ValueError("Invalid outcome order")
                         previous = pos
                         yield pos
@@ -171,6 +203,11 @@ class Outcomes:
         import pyarrow.parquet as pq
 
         expected = {"rejects": counts.rejected, "skipped": counts.skipped}
+        for kind, total in expected.items():
+            if not total:
+                stale = self.root / (kind + ".parquet")
+                if stale.is_file():
+                    stale.unlink(missing_ok=True)
         with ExitStack() as files, ExitStack() as writers:
             streams = {}
             for kind, total in expected.items():

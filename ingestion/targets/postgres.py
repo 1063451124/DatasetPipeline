@@ -5,7 +5,7 @@ from dataclasses import asdict
 from hashlib import sha256
 
 from ..models import Target, canonical
-from .common import Column, Index, Snapshot, _describe
+from .common import Column, Index, Snapshot, _describe, _wider
 from .postgres_values import Projection
 from .postgres_write import PostgresWriter
 
@@ -28,6 +28,14 @@ class PostgresAdapter:
                 yield conn, canonical([db, system])
         except psycopg.Error as exc:
             state = exc.sqlstate or ""
+            msg = str(exc).lower()
+            if (
+                state.startswith("28")
+                or "authentication failed" in msg
+                or ("role " in msg and "does not exist" in msg)
+                or "no pg_hba.conf" in msg
+            ):
+                raise RuntimeError("AUTH") from None
             if state.startswith(("08", "57P")) or state in ("40001", "40P01") or isinstance(exc, psycopg.OperationalError):
                 raise ConnectionError("TRANSIENT") from None
             raise RuntimeError("PG_COMMAND") from None
@@ -110,12 +118,16 @@ class PostgresAdapter:
                         blockers=tuple(blockers), options_digest=options)
 
     @contextmanager
-    def bind(self, connection, rules, options, recorded=None, *, apply=False, checkpoint=None):
+    def bind(self, connection, rules, options, recorded=None, *, apply=False, checkpoint=None, read_only=False):
         identity = rules["target_identity"]
         target = Target.from_identity(identity)
         with self._connect(target, connection) as (conn, instance):
             if identity["instance"] != instance:
                 raise ValueError("INSTANCE_CHANGED")
+            if read_only:
+                snap = self._read_only_snapshot(target, conn, instance, rules["approved_changes"], recorded)
+                yield PostgresWriter(conn, target, Projection(rules, target), rules["policies"], options, read_only=True)
+                return
             snap = self._apply(target, conn, instance, rules["approved_changes"], recorded, apply)
             if checkpoint:
                 checkpoint(snap.object_id, len(snap.indexes))
@@ -123,6 +135,30 @@ class PostgresAdapter:
                 if self._snapshot(target, conn, instance) != snap:
                     raise ValueError("STRUCTURE_CHANGED")
             yield PostgresWriter(conn, target, Projection(rules, target), rules["policies"], options, validate)
+
+    def _read_only_snapshot(self, target, conn, instance, changes, recorded):
+        before = changes["before"]
+        after = changes["after"]
+        snap = self._snapshot(target, conn, instance)
+        expected_oid = (recorded or {}).get("object_id") or before["object_id"]
+        if not snap.object_id or (expected_oid and snap.object_id != expected_oid):
+            raise ValueError("STRUCTURE_CHANGED")
+        if snap.blockers or list(snap.primary_key) != list(after["primary_key"]):
+            raise ValueError("STRUCTURE_CHANGED")
+        actual_cols = {c.name: c for c in snap.columns}
+        for exp in after["columns"]:
+            act = actual_cols.get(exp["name"])
+            if act is None:
+                raise ValueError("STRUCTURE_CHANGED")
+            if exp["name"] in ("_id", "run_id"):
+                if act.nullable != exp["nullable"] or act.physical != exp["physical"]:
+                    raise ValueError("STRUCTURE_CHANGED")
+                continue
+            if act.physical != exp["physical"] and not _wider(act.physical, exp["physical"]):
+                raise ValueError("STRUCTURE_CHANGED")
+            if not exp["nullable"] and act.nullable:
+                raise ValueError("STRUCTURE_CHANGED")
+        return snap
 
     def _apply(self, target, conn, instance, changes, recorded, apply):
         before = changes["before"]

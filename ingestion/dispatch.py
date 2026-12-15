@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict
+from pathlib import Path
 
 from .models import canonical
 from .run_control import RunControl
@@ -107,6 +108,9 @@ def launch(store, root, run, connection, request, expected, budget):
     argv = [sys.executable, "-m", "ingestion._worker", "--run-id", run, "--request-id", request]
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT") if k in os.environ}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    pkg_root = Path(__file__).resolve().parent.parent
+    in_site = any(part in ("site-packages", "dist-packages") for part in pkg_root.parts)
+    popen_cwd = None if in_site else str(pkg_root)
     process = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -114,15 +118,40 @@ def launch(store, root, run, connection, request, expected, budget):
         stderr=subprocess.DEVNULL,
         close_fds=True,
         start_new_session=True,
+        cwd=popen_cwd,
         env=env,
         shell=False,
     )
     threading.Thread(target=process.wait, daemon=True).start()
     packet = struct.pack("!I", len(payload)) + payload
+
+    def _mark_failed(fail_on_missing=False):
+        try:
+            with lock:
+                latest = store.load_run(run)
+                reg = latest["cursor"].get("registration", {})
+                if reg.get("request") == request:
+                    clean_cursor = dict(latest["cursor"])
+                    clean_cursor.pop("registration", None)
+                    patch = dict(cursor_and_schema_json=clean_cursor)
+                    if process.poll() is not None or fail_on_missing:
+                        patch.update(status="failed", reason_code="WORKER_START")
+                    store.update_run(
+                        run,
+                        latest["summary"].revision,
+                        latest["owner"],
+                        **patch,
+                    )
+                    return store.get_run(run)
+        except Timeout:
+            return store.get_run(run)
+        return None
+
     try:
         with process.stdin:
             _transfer(process.stdin.fileno(), len(packet), packet)
-    except OSError:
+    except (OSError, TimeoutError, ValueError):
+        _mark_failed(fail_on_missing=False)
         raise RuntimeError("Worker channel failed") from None
     deadline = time.monotonic() + 15
     while True:
@@ -132,20 +161,8 @@ def launch(store, root, run, connection, request, expected, budget):
         ):
             return row["summary"]
         if process.poll() is not None or time.monotonic() > deadline:
-            try:
-                with lock:
-                    latest = store.load_run(run)
-                    if latest["cursor"].get("registration", {}).get("request") == request:
-                        store.update_run(
-                            run,
-                            latest["summary"].revision,
-                            None,
-                            status="failed",
-                            reason_code="WORKER_START",
-                            cursor_and_schema_json=c.cursor,
-                        )
-                        return store.get_run(run)
-            except Timeout:
-                return store.get_run(run)
+            updated = _mark_failed(fail_on_missing=True)
+            if updated is not None:
+                return updated
             raise RuntimeError("Worker claim unconfirmed")
         time.sleep(0.05)

@@ -9,7 +9,7 @@ def quote(name):
 
 
 class PostgresWriter:
-    def __init__(self, conn, target, projection, policies, options, validate=None):
+    def __init__(self, conn, target, projection, policies, options, validate=None, *, read_only=False):
         self.conn = conn
         self.target = quote(target.schema) + "." + quote(target.name)
         self.projection = projection
@@ -19,12 +19,14 @@ class PostgresWriter:
         self.document_limit = options["max_document_bytes"]
         self.statement_two_calls = []
         self.validate = validate
+        self.read_only = read_only
         self._prepared_tails = {}
         self.names = projection.names
         self.columns = ", ".join(map(quote, self.names))
-        definitions = ", ".join(quote(name) + " " + projection.columns[name].physical for name in self.names)
-        with conn.transaction():
-            conn.execute("CREATE TEMP TABLE ingestion_stage (src_pos bigint NOT NULL, " + definitions + ") ON COMMIT DELETE ROWS")
+        if not read_only:
+            definitions = ", ".join(quote(name) + " " + projection.columns[name].physical for name in self.names)
+            with conn.transaction():
+                conn.execute("CREATE TEMP TABLE ingestion_stage (src_pos bigint NOT NULL, " + definitions + ") ON COMMIT DELETE ROWS")
 
     def prepare(self, result):
         prepared, size, tail = self.projection.prepare_tail(result, self.document_limit, self.max_rows)
@@ -83,6 +85,8 @@ class PostgresWriter:
         return Outcome(row, "skipped", "DUPLICATE_UNCHECKED")
 
     def write_batch(self, rows, done, *, recover=False):
+        if self.read_only:
+            raise RuntimeError("Read-only writer")
         try:
             todo = [i for i in range(len(rows)) if i not in done]
             if recover and todo:

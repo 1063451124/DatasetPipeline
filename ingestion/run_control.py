@@ -20,6 +20,7 @@ class RunControl:
         self.pending = record["pending"]
         r = record["summary"]
         self.plan_id = r.plan_id
+        self.parent_run_id = r.parent_run_id
         counts = Counts(
             self.options["expected"],
             r.inserted,

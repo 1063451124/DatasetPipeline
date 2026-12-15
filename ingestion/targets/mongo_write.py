@@ -1,8 +1,28 @@
 """Ordered writes. Positions are always indices into the original pending package."""
 
-from ..models import Outcome
+import json
+
+from ..models import Outcome, sanitize_text
 
 ROW_ERRORS = {22, 52, 53, 55, 56, 57, 121, 171, 201, 357, 378, 10334, 11000, 16755}
+
+
+def _validation_detail(err):
+    parts = {}
+    if err.get("errmsg"):
+        parts["errmsg"] = err["errmsg"]
+    info = err.get("errInfo")
+    if isinstance(info, dict):
+        if "details" in info:
+            parts["details"] = info["details"]
+        elif info:
+            parts["errInfo"] = info
+    elif info is not None:
+        parts["errInfo"] = info
+    if not parts:
+        return ""
+    text = json.dumps(parts, ensure_ascii=False, separators=(",", ":"), default=str)
+    return sanitize_text(text, max_len=512)
 
 
 class OrderedWriter:
@@ -60,7 +80,7 @@ class OrderedWriter:
 
         try:
             self.col.insert_many(docs, ordered=True)
-            return len(docs), None
+            return len(docs), None, ""
         except BulkWriteError as exc:
             details = exc.details
             errors = details.get("writeErrors", [])
@@ -75,10 +95,11 @@ class OrderedWriter:
                 or "keyPattern" not in err
                 and " index: _id_ dup key:" in err.get("errmsg", "")
             ):
-                return index, "duplicate"
+                return index, "duplicate", ""
             if err["code"] not in ROW_ERRORS:
                 raise ConnectionError("UNCERTAIN") from None
-            return index, "MONGO_" + str(err["code"])
+            detail = _validation_detail(err) if err["code"] == 121 else ""
+            return index, "MONGO_" + str(err["code"]), detail
         except (ConnectionFailure, WriteConcernError):
             raise ConnectionError("UNCERTAIN") from None
         except OperationFailure as exc:
@@ -111,7 +132,7 @@ class OrderedWriter:
         groups = None
         while todo:
             docs = [rows[i].document for i in todo]
-            count, reason = self._insert(docs)
+            count, reason, detail = self._insert(docs)
             for i in todo[:count]:
                 done[i] = Outcome(rows[i], "inserted")
                 if groups is not None:
@@ -133,7 +154,7 @@ class OrderedWriter:
             elif not self.quarantine:
                 return failed, reason
             else:
-                done[failed] = Outcome(rows[failed], "write", reason)
+                done[failed] = Outcome(rows[failed], "write", reason, detail)
                 if groups is None:
                     todo = todo[count + 1 :]
                     continue
