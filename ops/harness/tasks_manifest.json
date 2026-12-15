@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "description": "Machine-enforced boundary manifest for zero-context external development tasks.",
+  "tasks": {
+    "TASK-001": {
+      "title": "Probe 多行通配符、目录与文件路径混合输入通用化解析",
+      "prompt_file": "docs/model_exchange/tasks/TASK-001-probe-multiline-glob-selection.md",
+      "branch": "feat/task-001-probe-multiline-selection",
+      "allowed_modify": [
+        "schema_probe/source.py"
+      ],
+      "allowed_create": [
+        "tests/test_multiline_selection.py"
+      ],
+      "required_files": [
+        "schema_probe/source.py",
+        "tests/test_multiline_selection.py"
+      ],
+      "test_commands": [
+        ["{python}", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_multiline_selection.py"]
+      ]
+    },
+    "TASK-002": {
+      "title": "Ingestion 运行结果离线只读诊断摘要 CLI (python -m ingestion.diagnose)",
+      "prompt_file": "docs/model_exchange/tasks/TASK-002-ingestion-outcome-diagnose-cli.md",
+      "branch": "feat/task-002-ingestion-diagnose-cli",
+      "allowed_modify": [],
+      "allowed_create": [
+        "ingestion/diagnose.py",
+        "ingestion/tests/test_diagnose_cli.py"
+      ],
+      "required_files": [
+        "ingestion/diagnose.py",
+        "ingestion/tests/test_diagnose_cli.py"
+      ],
+      "test_commands": [
+        ["{python}", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "ingestion/tests/test_diagnose_cli.py"]
+      ]
+    },
+    "TASK-003": {
+      "title": "无外网服务器单文件自解压部署包构建器 (ops/packaging/build_standalone_deploy.py)",
+      "prompt_file": "docs/model_exchange/tasks/TASK-003-offline-self-extracting-packager.md",
+      "branch": "feat/task-003-standalone-deploy-packager",
+      "allowed_modify": [],
+      "allowed_create": [
+        "ops/packaging/build_standalone_deploy.py",
+        "tests/test_standalone_packager.py"
+      ],
+      "required_files": [
+        "ops/packaging/build_standalone_deploy.py",
+        "tests/test_standalone_packager.py"
+      ],
+      "test_commands": [
+        ["{python}", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_standalone_packager.py"]
+      ]
+    }
+  }
+}

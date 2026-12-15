@@ -1,36 +1,28 @@
 # Agent 交换指令
 
-> 本文件传递当前任务与角色分工。新指令置顶，交接完成后旧记录压缩为一行。以项目负责人最终拍板、Antigravity 的需求收口与评审放行结论及 GitHub 现场为准。无法确认的状态写「待核实」。
+> 本文件传递当前主干状态、角色分工与外部任务派发入口。新指令置顶，历史记录压缩归档。以项目负责人（Kevin）最终拍板、Antigravity 的需求收口与评审放行结论及 GitHub `main` 现场为准。
 
-## 2026-12-14 · 当前交接（Astra高 → 6.1 Terra / Neon → Antigravity）
+## 2026-12-15 · 主干全量收口（Probe v3.1.1 + Ingestion v2 40/40 已合入 `main`）与零上下文任务实验启动
 
-- **当前协作分工（PR 内直接互动）**
-  - **项目负责人（Kevin）**：定业务诉求、处理架构硬阻断（Blocker）裁决、负责最终合入 `main`。
-  - **Antigravity（接替 Neon）**：需求收口、项目管控、逐行源码与实库证据审查、批次门禁与放行；跨批次架构分歧写入 `ops/collab/ESCALATE_TO_ASTRA.md` 升级裁决。
-  - **Astra**：架构师 / 技术担纲，负责技术设计与跨批次契约裁决。
-  - **6.1 Terra（接替 Astra高，运行于 Codex CLI）**：代码实现、实库验证、历史黑盒对拍、离线 wheel 打包与提 PR。
-- **架构与审查红线（最高优先级）**　严禁出于需求做补丁式妥协；必须优先做通用化抽象设计（多后端差异严格收口在适配器层，公共链路零特判）。仅遇到客观不可调和的真 Blocker 时停下升级裁决。审查坚持**必审真实源码、实库真跑反 Mock、全量 0 failed / 0 skipped、源码外离线 wheel 冒烟**。
-- **当前任务**　完成 `Astra高 → 6.1 Terra` 只读接手核对。尚未收到启动 PR3b 编码的明确放行指令；若后续收到明确任务，按获准范围执行。
-- **现场基线**　`main` 已合入 [#11](https://github.com/1063451124/DatasetPipeline/pull/11)（PR3a MongoDB 实库代码）、[#12](https://github.com/1063451124/DatasetPipeline/pull/12)（PR3a 244 项全量与离线 wheel 归档，已补齐 Neon 此前要求的实库证据）及 [#13](https://github.com/1063451124/DatasetPipeline/pull/13)（交接区建立）。Neon → Antigravity 与 Astra高 → 6.1 Terra 双向交接口径已合并归档。
-- **PR3a 非阻断遗留（留待 PR4）**　`ingestion/targets/mongo_write.py` 对 MongoDB `121` 校验拒收当前仅记 `"MONGO_121"`，PR4 时顺手透传 `errInfo`/`errmsg` 详情至 `rejects.parquet` 的 `reason` 字段以便定位违规字段。
-- **未决范围**　I01–I05 的 PostgreSQL 侧、B01–B05（PR3b），以及 E01–E05（PR4）。尚未实现 PostgreSQL 业务适配器；当前仅 MongoDB 可由独立 worker 实写（PostgreSQL 已作为控制库实测）。
-- **停步点**　完成接手核对后停步等待明确任务指令。后续每个批次提 PR 后停步待审，无默认合入、跨批或修改生产环境授权。
+- **当前协作分工**
+  - **项目负责人（Kevin）**：定业务方向、架构硬阻断（Blocker）裁决、调度外部开发资源、掌控最终合入 `main`。
+  - **Antigravity（接替 Neon）**：需求收口、局部任务规格与防越界 Harness 设计、逐行源码与实库证据审查、批次门禁把关；遇跨模块架构契约冲突写入 `ops/collab/ESCALATE_TO_ASTRA.md` 交架构师 `Astra` 裁决。
+  - **Hydrogen (High) / 外部受控开发资源**：按白名单任务包与 Harness 门禁执行代码实现、实库三向对拍与测试验证。
+- **主干现场基线（`main` 已全部合入，零遗留未验项）**
+  - **Ingestion v2 PR3b（[#16](https://github.com/1063451124/DatasetPipeline/pull/16)）**：PostgreSQL 业务目标适配器（会话级临时表 + 预编码 `COPY FROM STDIN` + 同事务三分支 SQL 投影快路径），10 万行宽表较 `1.3.9` 提速 **+19.6%**。
+  - **Ingestion v2 PR4（[#17](https://github.com/1063451124/DatasetPipeline/pull/17)）**：一次性匿名 `stdin` 凭据管道、Jupyter 约 5 秒异步轮询与免密挂接/重开、双流 Parquet 极端中断原子恢复、定点补写 `create_repair_run` 与 `reconcile(applied=...)` 血缘核减闭环、受控演进后历史运行只读回查兼容、MongoDB `121` 校验详情脱敏透传、源码外离线 wheel 冒烟。**`docs/ingestion_v2/acceptance_1.2.csv` 全部 40/40 项已通过**（全仓实库 `287 passed, 0 failed, 0 skipped`）。
+  - **Probe v3.1.1（[#18](https://github.com/1063451124/DatasetPipeline/pull/18)）**：伯努利抽样数组测宽纯正则向量化提速（~30x）、抽样跳过全文件 SHA-256、后台原子进度与存活通道、完整恢复 `2.3.5` 内联报告与 HTML/CSV/Excel 回填对拍。
+- **当前活跃工作：零上下文局部任务派发实验（External Harnessed Tasks）**
+  - 任务派发中心：[docs/model_exchange/tasks/README.md](tasks/README.md)
+  - 机械防越界门禁：`ops/harness/verify_task_bounds.py` + `ops/harness/tasks_manifest.json`
+  - 首批开放独立任务：`TASK-001`（Probe 多行混合通配符解析）、`TASK-002`（Ingestion 离线结果只读诊断 CLI）、`TASK-003`（无外网单文件自解压部署包构建器）。
+- **外部开发资源硬规则（最高优先级）**
+  1. 接到 `TASK-00X` 时，**只允许**修改/新建该任务清单声明的白名单文件，严禁顺手重构其他模块、严禁修改 `ops/harness/*`、`dataset_catalog/*`、`docs/model_exchange/frozen/*` 或 `pyproject.toml`。
+  2. 严禁补丁式特判，必须采用规格书要求的通用化模型。
+  3. 提交 PR 前必须运行 `python -B ops/harness/verify_task_bounds.py --task <TASK_ID> --require-changes --run-tests` 取得 `[HARNESS PASS]`，发起 PR 后立即停步待 Antigravity 逐行审查，**严禁自行合并 `main`**。
 
-## 给 6.1 Terra 的首条接手指令
+---
 
-> 阅读根目录 `AGENTS.md`、本文件、[项目上下文](CONTEXT.md)与[接续清单](NEXT.md)，核对当前分支、HEAD、远端 `main`、未提交变更与活跃 PR。仅做只读接手核对：不要改动代码，用简短中文回报（1）当前基线与已验/未验状态，（2）PR3b 接入 PostgreSQL 前的架构衔接点与通用化思路，（3）停步点与需要确认的前提。
+## 历史交接压缩归档
 
-## 收到 PR3b 放行后
-
-1. 从届时最新 `main` 切新分支，按[接续清单](NEXT.md)与[开发指引](frozen/Ingestion_v2_Developer_Guide_1.2.txt)第 6、7、9、10、12 节实现 PostgreSQL 业务目标与通用多后端接入（零补丁特判，保持驱动按需懒加载）。
-2. 复用共享集成套件在隔离真实 PostgreSQL 上验收，仅更新 `docs/ingestion_v2/acceptance_1.2.csv` 中 I01–I05 的 PostgreSQL 两列与 B01–B05，保持 MongoDB 证据与 E 项不动。
-3. 在 `docs/ingestion_v2/pr3b/` 归档脱敏的 `report.md`、`pytest.txt`、`wheel.txt`（含实测 SHA、环境拓扑、对拍结果、AST 依赖与行数统计），发起 PR 待 Antigravity 复核放行。
-
-## 换手模板
-
-- 日期、交出方、接手方、评审方
-- 负责人 / Antigravity 结论及出处，已放行与未放行范围
-- 起点、工作分支、实测 SHA、PR 链接、工作区保留项
-- 已交付接口、未决问题、涉及验收编号与证据路径
-- 可复现命令、环境前提、实测结果或未验原因
-- 下一步首个动作、禁止越界项、停步条件
+- `2026-12-14`：`Neon → Antigravity` 与 `Astra高 → 6.1 Terra` 完成交接并精简 `model_exchange`（[#13](https://github.com/1063451124/DatasetPipeline/pull/13)–[#15](https://github.com/1063451124/DatasetPipeline/pull/15)），确立三向对拍（Performance + Interface + Result）与零补丁门禁。
