@@ -91,13 +91,14 @@ def _nested(parts: list[FieldObservation]) -> NestedObservation:
     return result
 
 
-def _nested_type(nested: NestedObservation, family: str) -> str:
+def _nested_type(nested: NestedObservation, family: str) -> tuple[str, bool]:
     paths = {path: set(kinds) for path, kinds in nested.path_types.items()}
     if nested.max_array_width and not nested.other_arrays:
         width = nested.max_array_width
         paths.setdefault("$", set()).add("array")
         paths["$/[]"] = {"integer" if width == 129 else f"int{width}"}
     children = {}
+    uncertain = False
     for path in sorted(paths, key=lambda value: (-value.count("/"), value)):
         kinds = paths[path] - {"null"}
         if not kinds:
@@ -110,21 +111,27 @@ def _nested_type(nested: NestedObservation, family: str) -> str:
             else:
                 hint = max(kinds, key=lambda kind: int(kind[3:]))
         elif kinds == {"array"}:
-            hint = f"array<{children.get(path, {}).get('[]', 'unknown')}>"
+            member = children.get(path, {}).get("[]")
+            uncertain |= member is None
+            hint = f"array<{member or 'unknown'}>"
         elif kinds == {"object"}:
             members = children.get(path, {})
+            uncertain |= not members
             hint = "object<" + (",".join(f"{k}:{v}" for k, v in sorted(members.items())) or "unknown") + ">"
         else:
             hint = next(iter(kinds)) if len(kinds) == 1 else "json"
+        uncertain |= hint in ("unknown", "json")
         if path == "$":
-            return hint if hint.startswith(family + "<") else f"{family}<unknown>"
+            if hint.startswith(family + "<"):
+                return hint, uncertain
+            return f"{family}<unknown>", True
         parent, key = path.rsplit("/", 1)
         if key != "[]":
             key = key.replace("~2", "[").replace("~1", "/").replace("~0", "~")
-            if not key or any(char in key for char in ',<>:"\\') or key == "[]":
+            if not key or re.search(r'[,<>:"\\\x00-\x1f]', key) or key == "[]":
                 key = json.dumps(key, ensure_ascii=False)
         children.setdefault(parent, {})[key] = hint
-    return f"{family}<unknown>"
+    return f"{family}<unknown>", True
 
 
 def _number_type(name: str, counts: Counter, numeric: NumericEnvelope, leading_zero: int) -> str | None:
@@ -160,11 +167,11 @@ def _recommend(name: str, counts: Counter, risks: Counter, numeric: NumericEnvel
     family = max(groups, key=groups.get)
     dominant = groups[family]
     share = round(dominant / total, 8)
+    if family == "text" and (scalar := groups["number"] + groups["boolean"]):
+        risks["mixed_scalar_lexemes"] = scalar
     if 100 * dominant < 80 * total:
         return CandidateType(None, "ambiguous", "no_dominant_type", family, share, 0)
     incompatible = counts["json_array"] + counts["json_object"] if family == "text" else total - dominant
-    if family == "text" and (scalar := groups["number"] + groups["boolean"]):
-        risks["mixed_scalar_lexemes"] = scalar
     status = "conflict" if incompatible else "candidate"
     reason = "incompatible_type_families" if incompatible else None
     if not incompatible and total < 5:
@@ -186,15 +193,16 @@ def _recommend(name: str, counts: Counter, risks: Counter, numeric: NumericEnvel
                 status = "ambiguous"
     elif family in {"array", "object"}:
         array_type = integer_array_type(counts, nested) if family == "array" else None
+        uncertain = False
         if array_type:
             dtype = array_type
         elif native and native.get("kind") == {"object": "json_object", "array": "array"}[family]:
             dtype = native["logical_type"]
         else:
-            dtype = _nested_type(nested, family)
+            dtype, uncertain = _nested_type(nested, family)
         if family == "array" and nested.other_arrays and dtype.startswith("array<int"):
-            dtype = "array<json>"
-        if "unknown" in dtype or "json" in dtype:
+            dtype, uncertain = "array<json>", True
+        if uncertain:
             reason = reason or "nested_structure_uncertain"
     elif family in {"float", "typed", "map", "json"}:
         dtype = native["logical_type"] if native else None

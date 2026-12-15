@@ -353,6 +353,16 @@ def validate_report(report: ProbeReport) -> list[str]:
         errors.append("Expected a shared_tokens v5 report")
     if report.scan.mode not in {"full", "sample"} or not report.observation_id or not report.dataset_id:
         errors.append("Invalid scan mode or identity")
+    for source in report.source_files:
+        if source.content_identity is None and report.source_id is None and report.scan.mode == "full":
+            continue  # Historical unregistered reports can be audited but cannot be approved.
+        identity = source.content_identity or ""
+        if report.scan.mode == "sample" and report.source_id is None:
+            valid_identity = re.fullmatch(r"snapshot:[0-9a-f]{64}", identity)
+        else:
+            valid_identity = re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", identity)
+        if not valid_identity:
+            errors.append(f"{source.partition_id}: invalid source identity")
     if len(set(report.columns)) != len(report.columns) or set(report.columns) != set(report.fields):
         errors.append("Column names and report fields differ")
     ids = [item.partition_id for item in report.source_files]

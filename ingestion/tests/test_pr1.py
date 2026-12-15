@@ -113,7 +113,9 @@ def test_p01_identity_and_facts(scene, sample, tmp_path):
     assert i.mode == "full"
     viewed = svc.inspect_probe(sampled)
     assert viewed.mode == "sample"
-    assert viewed == svc.inspect_observation(sampled["observation_id"])
+    assert not viewed.registered
+    with pytest.raises(ValueError, match="Unregistered"):
+        svc.inspect_observation(sampled["observation_id"])
     assert all(part["expected_rows"] is None for part in viewed.binding["partitions"])
     draft = svc.build_draft(viewed, TARGET)
     draft.id_rule = {"mode": "generated"}
@@ -121,7 +123,7 @@ def test_p01_identity_and_facts(scene, sample, tmp_path):
     with pytest.raises(ValueError, match="Full"):
         approve(svc, draft)
     draft.inspection = replace(viewed, mode="full")
-    with pytest.raises(ValueError, match="Stale"):
+    with pytest.raises(ValueError, match="Unregistered"):
         approve(svc, draft)
     with svc._store._session() as q:
         assert q("SELECT count(*) FROM metadata.ingestion_plans").fetchone()[0] == 0
@@ -725,8 +727,10 @@ def test_partial_sample_is_preview_only(tmp_path):
     db = tmp_path / "metadata.duckdb"
     result = probe(tmp_path, db, mode="sample", sample_percent=40)
     svc = Controlled(control=Control.local(db), work_root=tmp_path)
-    i = svc.inspect_observation(result["observation_id"])
-    assert i.mode == "sample" and i == svc.inspect_probe(result)
+    i = svc.inspect_probe(result)
+    assert i.mode == "sample" and not i.registered
+    with pytest.raises(ValueError, match="Unregistered"):
+        svc.inspect_observation(result["observation_id"])
     draft = svc.build_draft(i, TARGET)
     draft.id_rule = {"mode": "generated"}
     assert svc.validate_draft(draft).valid

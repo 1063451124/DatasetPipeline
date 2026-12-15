@@ -74,6 +74,24 @@ def _bind(store, report, paths, registered):
     from schema_probe import source
 
     inputs = source.prepare_files(paths, sniff_rows=report.scan.sniff_rows, threads=1)
+    snapshot_sample = report.scan.mode == "sample" and report.source_id is None
+    if snapshot_sample:
+        parts = []
+        snapshots = []
+        for snap, parser, file, part in zip(inputs.snapshots, inputs.parsers, report.source_files, report.partitions, strict=True):
+            edge = source.compute_edge_sha256(snap.path)
+            if (snap.size_bytes != file.size_bytes or snap.mtime_ns != file.mtime_ns
+                    or file.content_identity != "snapshot:" + edge
+                    or canonical(asdict(parser)) != canonical(file.parser)
+                    or list(parser.columns) != report.columns or part.partition_id != file.partition_id):
+                raise ValueError(f"Sample snapshot or parser mismatch at {file.partition_id}")
+            snap = replace(snap, partition_id=file.partition_id, edge_sha256=edge)
+            snapshots.append(snap)
+            parts.append(dict(asdict(snap), original_path=file.path, parser=file.parser, expected_rows=None))
+        source.verify_file_snapshots(tuple(snapshots))
+        return {"source_id": None, "observation_id": report.observation_id,
+                "content_fingerprint": "snapshot:" + source.snapshot_fingerprint(tuple(snapshots)),
+                "partitions": parts}
     snapshots = []
     for snap, parser, file in zip(inputs.snapshots, inputs.parsers, report.source_files, strict=True):
         if (snap.size_bytes != file.size_bytes or canonical(asdict(parser)) != canonical(file.parser)
@@ -114,9 +132,10 @@ def _inspect(store, report, obs, base, binding, overrides):
             or len({f.partition_id for f in report.source_files}) != len(report.source_files)):
         raise ValueError("Invalid partition totals or IDs")
     paths = _resolve(report.source_files, base, binding, overrides)
-    bound = _bind(store, report, paths, obs is not None)
+    registered = obs is not None and report.source_id is not None
+    bound = _bind(store, report, paths, registered)
     return Inspection(report.observation_id, report.source_id, tuple(report.columns),
-                      canonical(bound), canonical(report.to_dict()["fields"]), obs is not None, report.scan.mode,
+                      canonical(bound), canonical(report.to_dict()["fields"]), registered, report.scan.mode,
                       report.dataset_id, report.scan.engine_version, report.scan.rows_profiled)
 
 

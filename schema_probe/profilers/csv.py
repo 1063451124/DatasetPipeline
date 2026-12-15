@@ -65,7 +65,7 @@ def _profile_fields(connection, relation: str, columns: list[str], partition_id:
 
 def profile_csv_partition(connection, relation: str, columns: list[str], partition_id: str,
                           *, sample_percent: float | None = None,
-                          evidence_max_chars: int = 512) -> PartitionSummary:
+                          evidence_max_chars: int = 512, progress=None) -> PartitionSummary:
     validate_args(sample_percent, evidence_max_chars)
     temporary = f"probe_sample_{uuid4().hex}"
     timings = {"sample_materialize": 0.0, "basic_profile": 0.0, "numeric_profile": 0.0}
@@ -78,6 +78,8 @@ def profile_csv_partition(connection, relation: str, columns: list[str], partiti
         relation = f'"{temporary}"'
         timings["sample_materialize"] = perf_counter() - started
     try:
+        if progress:
+            progress(phase='scan')
         rows, fields = _profile_fields(connection, relation, columns, partition_id, evidence_max_chars, timings)
     finally:
         if sample_percent is not None:

@@ -233,7 +233,7 @@ def _integer_array(connection, relation: str, name: str, result: FieldObservatio
 
 def profile_parquet_partition(connection, relation: str, columns: list[str], partition_id: str,
                               *, sample_percent: float | None = None,
-                              evidence_max_chars: int = 512) -> PartitionSummary:
+                              evidence_max_chars: int = 512, progress=None) -> PartitionSummary:
     validate_args(sample_percent, evidence_max_chars)
     temporary = f"probe_parquet_{uuid4().hex}"
     timings = {"sample_materialize": 0.0, "scalar_profile": 0.0, "array_profile": 0.0, "text_profile": 0.0}
@@ -244,22 +244,27 @@ def profile_parquet_partition(connection, relation: str, columns: list[str], par
         relation = f'"{temporary}"'
         timings["sample_materialize"] = perf_counter() - started
     try:
+        if progress:
+            progress(phase='scan')
         described = connection.execute(f"DESCRIBE SELECT * FROM {relation}").fetchall()
         types = {row[0]: duckdb.sqltype(row[1]) for row in described}
         rows = connection.execute(f"SELECT count(*) FROM {relation}").fetchone()[0]
         fields = {}
+        text_columns = [name for name in columns if _kind(types[name]) in {"text", "json"}]
+        if text_columns:
+            started = perf_counter()
+            _, text_fields = _profile_fields(connection, relation, text_columns, partition_id, evidence_max_chars)
+            timings["text_profile"] += perf_counter() - started
         for name in columns:
             dtype = types[name]
             kind = _kind(dtype)
             started = perf_counter()
             if kind in {"text", "json"}:
-                _, text = _profile_fields(connection, relation, [name], partition_id, evidence_max_chars)
-                fields[name] = text[name]
+                fields[name] = text_fields[name]
                 for item in fields[name].evidence:
                     item.representation = "native_value_as_text"
                 fields[name].native = {"type": str(dtype), "kind": kind, "logical_type": _logical(dtype),
                                        "minimum": None, "maximum": None}
-                timings["text_profile"] += perf_counter() - started
             elif kind == "json_array":
                 fields[name] = _array(connection, relation, name, dtype, partition_id, evidence_max_chars)
                 timings["array_profile"] += perf_counter() - started

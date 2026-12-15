@@ -14,15 +14,15 @@ def _literal(value: str) -> str:
 
 def resolve_files(selection: str | list[str]) -> list[str]:
     if isinstance(selection, str) and selection.strip():
-        source = Path(selection).expanduser()
+        source = Path(selection.strip()).expanduser()
         if source.is_dir():
-            paths = sorted(p for p in source.iterdir() if p.suffix.lower() in {".csv", ".parquet", ".parq"})
+            paths = sorted(p for p in source.iterdir() if p.is_file() and p.suffix.lower() in {".csv", ".parquet", ".parq"})
         elif source.is_file():
             paths = [source]
         else:
-            paths = sorted(Path(p) for p in glob.glob(selection, recursive=True))
+            paths = sorted(Path(p) for p in glob.glob(str(source), recursive=True) if Path(p).is_file())
     elif isinstance(selection, list) and all(isinstance(p, str) and p.strip() for p in selection):
-        paths = [Path(p).expanduser() for p in selection]
+        paths = [Path(p.strip()).expanduser() for p in selection]
     else:
         raise ValueError("Expected a file, directory, glob or ordered list")
     if not paths:
@@ -34,11 +34,13 @@ def resolve_files(selection: str | list[str]) -> list[str]:
     return [str(p.resolve()) for p in paths]
 
 
-def compute_sha256(path: str | Path) -> str:
+def compute_sha256(path: str | Path, progress=None) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
-        while chunk := stream.read(1024 * 1024):
+        while chunk := stream.read(8 * 1024 * 1024):
             digest.update(chunk)
+            if progress:
+                progress(len(chunk))
     return digest.hexdigest()
 
 
@@ -155,6 +157,7 @@ def prepare_files(paths: list[str], *, sniff_rows: int, threads: int) -> Prepare
     paths = resolve_files(paths)
     parsers, snapshots = [], []
     with duckdb.connect(config={"threads": threads}) as connection:
+        connection.execute('SET enable_progress_bar = false')
         for index, path in enumerate(paths, 1):
             stat = Path(path).stat()
             snapshot = PartitionSnapshot(f"part-{index:05d}", path, stat.st_size, stat.st_mtime_ns)
