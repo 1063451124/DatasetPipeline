@@ -34,10 +34,10 @@ PYTHONDONTWRITEBYTECODE=1 python -B ops/harness/verify_task_bounds.py --tasks TA
 | 任务编号 | 状态 | 独立任务名称 | 允许修改的既有文件 | 允许新增的文件 | 规格书 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `TASK-001` | **已合入** | Probe 多行通配符、目录与文件路径混合输入通用化解析 | `schema_probe/source.py` | `tests/test_multiline_selection.py` | [TASK-001](TASK-001-probe-multiline-glob-selection.md) |
-| **`TASK-002`** | **待认领** | Ingestion 运行结果离线只读诊断摘要 CLI (`python -m ingestion.diagnose`) | **无（0 既有文件改动）** | `ingestion/diagnose.py`<br>`ingestion/tests/test_diagnose_cli.py` | [TASK-002](TASK-002-ingestion-outcome-diagnose-cli.md) |
-| **`TASK-003`** | **待认领** | 无外网服务器单文件自解压部署包构建器 (`ops/packaging/build_standalone_deploy.py`) | **无（0 既有文件改动）** | `ops/packaging/build_standalone_deploy.py`<br>`tests/test_standalone_packager.py` | [TASK-003](TASK-003-offline-self-extracting-packager.md) |
-| **`TASK-004`** | **待认领** | Probe 双观测报告结构与分布漂移对比器 (`python -m schema_probe.diff_reports`) | **无（0 既有文件改动）** | `schema_probe/diff_reports.py`<br>`tests/test_diff_reports.py` | [TASK-004](TASK-004-probe-report-diff.md) |
-| **`TASK-005`** | **待认领** | 已导出入库计划离线完整性核验与风险审计 CLI (`python -m ingestion.plan_lint`) | **无（0 既有文件改动）** | `ingestion/plan_lint.py`<br>`ingestion/tests/test_plan_lint.py` | [TASK-005](TASK-005-ingestion-plan-lint.md) |
+| **`TASK-002`** | **已合入** | Ingestion 运行结果离线只读诊断摘要 CLI (`python -m ingestion.diagnose`) | **无（0 既有文件改动）** | `ingestion/diagnose.py`<br>`ingestion/tests/test_diagnose_cli.py` | [TASK-002](TASK-002-ingestion-outcome-diagnose-cli.md) |
+| **`TASK-003`** | **已合入** | 无外网服务器单文件自解压部署包构建器 (`ops/packaging/build_standalone_deploy.py`) | **无（0 既有文件改动）** | `ops/packaging/build_standalone_deploy.py`<br>`tests/test_standalone_packager.py` | [TASK-003](TASK-003-offline-self-extracting-packager.md) |
+| **`TASK-004`** | **已合入** | Probe 双观测报告结构与分布漂移对比器 (`python -m schema_probe.diff_reports`) | **无（0 既有文件改动）** | `schema_probe/diff_reports.py`<br>`tests/test_diff_reports.py` | [TASK-004](TASK-004-probe-report-diff.md) |
+| **`TASK-005`** | **已合入** | 已导出入库计划离线完整性核验与风险审计 CLI (`python -m ingestion.plan_lint`) | **无（0 既有文件改动）** | `ingestion/plan_lint.py`<br>`ingestion/tests/test_plan_lint.py` | [TASK-005](TASK-005-ingestion-plan-lint.md) |
 
 ---
 
