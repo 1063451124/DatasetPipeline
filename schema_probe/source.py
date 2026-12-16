@@ -12,26 +12,69 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def resolve_files(selection: str | list[str]) -> list[str]:
+_SUPPORTED_SUFFIXES = frozenset({".csv", ".parquet", ".parq"})
+
+
+def _normalize_selectors(selection: str | list[str]) -> list[str]:
     if isinstance(selection, str) and selection.strip():
-        source = Path(selection.strip()).expanduser()
-        if source.is_dir():
-            paths = sorted(p for p in source.iterdir() if p.is_file() and p.suffix.lower() in {".csv", ".parquet", ".parq"})
-        elif source.is_file():
-            paths = [source]
-        else:
-            paths = sorted(Path(p) for p in glob.glob(str(source), recursive=True) if Path(p).is_file())
-    elif isinstance(selection, list) and all(isinstance(p, str) and p.strip() for p in selection):
-        paths = [Path(p.strip()).expanduser() for p in selection]
-    else:
-        raise ValueError("Expected a file, directory, glob or ordered list")
-    if not paths:
-        raise FileNotFoundError("No matching input files")
-    if any(not p.is_file() or p.suffix.lower() not in {".csv", ".parquet", ".parq"} for p in paths):
+        return [selection.strip()]
+    if (
+        isinstance(selection, list)
+        and selection
+        and all(isinstance(item, str) and item.strip() for item in selection)
+    ):
+        return [item.strip() for item in selection]
+    raise ValueError("Expected a file, directory, glob or ordered list")
+
+
+def _expand_selector(selector: str) -> list[Path]:
+    source = Path(selector).expanduser()
+    if source.is_dir():
+        matched = sorted(
+            p for p in source.iterdir()
+            if p.is_file() and p.suffix.lower() in _SUPPORTED_SUFFIXES
+        )
+        if not matched:
+            raise FileNotFoundError(f"No matching input files: {selector}")
+        return matched
+    if source.is_file():
+        if source.suffix.lower() not in _SUPPORTED_SUFFIXES:
+            raise ValueError("Expected CSV or Parquet files")
+        return [source]
+    matched = sorted(
+        Path(p) for p in glob.glob(str(source), recursive=True) if Path(p).is_file()
+    )
+    if not matched:
+        raise FileNotFoundError(f"No matching input files: {selector}")
+    if any(p.suffix.lower() not in _SUPPORTED_SUFFIXES for p in matched):
         raise ValueError("Expected CSV or Parquet files")
-    if len({p.suffix.lower() == ".csv" for p in paths}) != 1:
+    return matched
+
+
+def resolve_files(selection: str | list[str]) -> list[str]:
+    selectors = _normalize_selectors(selection)
+    resolved_paths: list[str] = []
+    seen_paths: set[str] = set()
+    seen_identities: set[tuple[int, int]] = set()
+    is_csv_flags: set[bool] = set()
+
+    for selector in selectors:
+        for path in _expand_selector(selector):
+            resolved = path.resolve()
+            resolved_str = str(resolved)
+            stat = resolved.stat()
+            identity = (stat.st_dev, stat.st_ino) if stat.st_ino else None
+            if resolved_str in seen_paths or (identity is not None and identity in seen_identities):
+                continue
+            seen_paths.add(resolved_str)
+            if identity is not None:
+                seen_identities.add(identity)
+            is_csv_flags.add(path.suffix.lower() == ".csv")
+            resolved_paths.append(resolved_str)
+
+    if len(is_csv_flags) != 1:
         raise ValueError("All partitions must have the same format")
-    return [str(p.resolve()) for p in paths]
+    return resolved_paths
 
 
 def compute_sha256(path: str | Path, progress=None) -> str:
