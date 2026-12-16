@@ -9,6 +9,8 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary, ref
 
 from .models import Connection, SourcePos, Status, Target, sanitize_text
+from .ui_fields import FieldGrid
+from .ui_rules import RuleControls
 
 _mounted = WeakKeyDictionary()
 _ACTIVE = (Status.RUNNING, Status.RETRY_WAIT)
@@ -77,7 +79,10 @@ class _Panel:
             value=connection.mode if connection else "direct",
         )
         self.secret = text("URI / DSN / 别名", connection.value if connection else "")
-        self.key = text("主键规则", '{"mode":"generated"}')
+        self.rules = RuleControls(w, self._listen, self._invalidate)
+        self.key = self.rules.key
+        self.grid = FieldGrid(w, service.field_types(), self._row_edit, self._toggle_row)
+        self.quarantine = w.Checkbox(description="隔离可定位的单条写入错误", value=True)
         self.conflicts = w.Checkbox(description="检查同键异值", value=True)
         self.invalid = w.Dropdown(options=["quarantine", "stop"], description="行错误")
         self.reject_limit = text("累计拒收上限")
@@ -89,7 +94,8 @@ class _Panel:
         self.search = text("筛选字段")
         self.filter = w.Dropdown(options=["全部", "候选待审", "有风险"])
         self.selection = w.SelectMultiple(rows=7, layout=w.Layout(width="95%"))
-        self.parent = text("父路径段", "[]")
+        self.parent = text("父对象", "")
+        self.parent.placeholder = '留空回顶层；多层用 ["a","b"]'
         self.storage = w.ToggleButtons(
             options=[("保留完整结构", "preserve"), ("每项存成文本", "item_json_text")]
         )
@@ -105,6 +111,7 @@ class _Panel:
         self.max_records = text("本次限额", "1000")
         self.probe = probe_result
         self.load = button("载入来源", self._load)
+        self.validate = button("校验 Schema", self._validate)
         self.preview = button("预览草案", self._preview)
         self.check = button("检查目标", self._check)
         self.approve = button("批准计划", self._approve)
@@ -115,12 +122,21 @@ class _Panel:
         self.attach = button("挂接 / 刷新运行", self._attach)
         self.read_target = button("目标实读样例", self._read_examples)
         self.outcome_kind = w.Dropdown(
-            options=[("拒收 (rejected)", "rejected"), ("跳过 (skipped)", "skipped"), ("待处理 (outstanding)", "outstanding")],
+            options=[
+                ("拒收 (rejected)", "rejected"),
+                ("跳过 (skipped)", "skipped"),
+                ("待处理 (outstanding)", "outstanding"),
+            ],
             value="rejected",
             description="结果类别",
         )
         self.outcome_stage = w.Dropdown(
-            options=[("全部", ""), ("transform", "transform"), ("write", "write"), ("conflict", "conflict")],
+            options=[
+                ("全部", ""),
+                ("transform", "transform"),
+                ("write", "write"),
+                ("conflict", "conflict"),
+            ],
             value="",
             description="阶段筛选",
         )
@@ -161,46 +177,20 @@ class _Panel:
         self.skip = button("跳过", lambda _: self._edit({"write": False}))
         self.write = button("写入", lambda _: self._edit({"write": True}))
         self.apply_storage = button("应用存法", lambda _: self._edit({"storage": self.storage.value}))
-        self.box = w.VBox(
-            [
-                self.input,
-                self.observation,
-                self.overrides,
-                self.parent_plan,
-                self.load,
-                self.summary,
-                w.HBox([self.backend, self.database, self.schema, self.name]),
-                self.connection_mode,
-                self.secret,
-                self.key,
-                w.HBox([self.conflicts, self.invalid, self.reject_limit]),
-                self.notice,
-                w.HBox([self.search, self.filter]),
-                self.selection,
-                w.HBox([self.parent, self.move, self.skip, self.write]),
-                w.HBox([self.storage, self.apply_storage]),
-                self.editor,
-                self.save,
-                self.derived,
-                self.functions,
-                self.indexes,
-                self.tokens,
-                w.HBox([self.limit, self.positions, self.preview]),
-                self.reviewer,
-                w.HBox([self.check, self.approve]),
-                w.HBox([self.create, self.run_id, self.reopen, self.attach]),
-                w.HBox([self.max_records, self.start, self.pause, self.read_target]),
-                self.run_status,
-                w.HBox([self.outcome_kind, self.outcome_stage, self.outcome_page, self.outcome_limit, self.browse_outcomes]),
-                self.outcome_list,
-                w.HBox([self.verify_skipped, self.applied_runs, self.do_reconcile]),
-                self.reconcile_output,
-                w.HBox([self.repair_kind, self.repair_plan_id, self.create_repair]),
-                w.HBox([self.export_kind, self.export_path, self.export_btn]),
-                self.status,
-                self.output,
-            ]
+        self.select_visible = button(
+            "勾选筛选结果", lambda _: setattr(self.selection, "value", self.grid.visible)
         )
+        self.clear = button("清空勾选", lambda _: setattr(self.selection, "value", ()))
+        self.infer_nulls = button("按探查设置可空", self._infer_nulls)
+        self.all_records = w.Checkbox(description="读完剩余数据", indent=False)
+        self._listen(self.all_records, lambda e: setattr(self.max_records, "disabled", e.new))
+        self.recent = w.Dropdown(description="已有运行", layout=w.Layout(width="85%"))
+        self.history = button("刷新运行列表", self._history)
+        self._listen(self.recent, self._choose_run)
+        self._listen(self.backend, self._target_view)
+        self._target_view()
+        self.clone = button("从运行派生草案", self._clone)
+        self.box = self._layout(w)
         self.box.panel = self
         for ctrl in (self.input, self.observation, self.overrides, self.parent_plan):
             self._listen(ctrl, self._source_changed)
@@ -213,6 +203,7 @@ class _Panel:
             self.secret,
             self.key,
             self.conflicts,
+            self.quarantine,
             self.invalid,
             self.derived,
             self.functions,
@@ -231,12 +222,135 @@ class _Panel:
             self._listen(ctrl, self._cancel)
         self._invalidate()
 
+    def _layout(self, w):
+        def fold(title, *items):
+            box = w.Accordion(children=[w.VBox(items)], selected_index=None)
+            box.set_title(0, title)
+            return box
+
+        def line(items):
+            return w.Box(items, layout=w.Layout(display="flex", flex_flow="row wrap", align_items="center"))
+
+        self.input.layout.width = self.secret.layout.width = "95%"
+        self.load.button_style = self.check.button_style = "primary"
+        self.approve.button_style = "success"
+        return w.VBox(
+            [
+                w.HTML(
+                    "<h3>1 · 来源与目标</h3>回填说明后请选择 reviewed/probe_report.json，清空观测 ID。"
+                    "同时填写时优先按观测 ID 读取台账原件。"
+                ),
+                self.input,
+                line([self.observation, self.parent_plan, self.load]),
+                fold("分片路径覆盖", self.overrides),
+                self.summary,
+                line([self.backend, self.database, self.schema, self.name]),
+                self.connection_mode,
+                self.secret,
+                self.rules.primary,
+                w.HTML(
+                    "<h3>2 · 确认字段</h3>直接修改表格，离开输入框后更新草案。删除说明即清空，选继承可恢复探查说明。"
+                    "字段名中的点号按原文保留。"
+                ),
+                line([self.search, self.filter, self.grid.count]),
+                self.grid.table,
+                line([self.select_visible, self.clear, self.write, self.skip, self.infer_nulls]),
+                line([self.parent, self.move, self.storage, self.apply_storage]),
+                w.HTML("批量操作仅作用于勾选项。「按探查设置可空」仅将有确认空值的勾选列设为可空。"),
+                fold("查看探查证据", self.grid.evidence, self.grid.detail),
+                fold("分子派生字段", self.rules.molecular),
+                fold(
+                    "高级规则 · 仅需自定义时展开",
+                    w.HTML(
+                        "选中一行修改字段 JSON 后请点「应用字段规则」。Python 主键在下方主键规则中配置 function 和 inputs。"
+                    ),
+                    self.selection,
+                    self.editor,
+                    self.save,
+                    self.key,
+                    self.derived,
+                    self.functions,
+                    self.indexes,
+                    self.tokens,
+                ),
+                line([self.conflicts, self.invalid, self.quarantine, self.reject_limit]),
+                self.notice,
+                w.HTML(
+                    "<h3>3 · 预览与审批</h3>填好审批人再检查目标。批准计划会冻结整个 Schema，启动运行后才写入目标。"
+                ),
+                line([self.limit, self.positions, self.validate, self.preview]),
+                line([self.reviewer, self.check, self.approve]),
+                self.status,
+                self.output,
+                w.HTML("<h3>4 · 运行与续跑</h3>"),
+                line([self.create, self.run_id, self.reopen, self.attach]),
+                fold("打开已有运行或派生新草案", self.recent, line([self.history, self.clone])),
+                line([self.max_records, self.all_records, self.start, self.pause, self.read_target]),
+                self.run_status,
+                fold(
+                    "结果、补写与对账",
+                    line(
+                        [
+                            self.outcome_kind,
+                            self.outcome_stage,
+                            self.outcome_page,
+                            self.outcome_limit,
+                            self.browse_outcomes,
+                        ]
+                    ),
+                    self.outcome_list,
+                    line([self.verify_skipped, self.applied_runs, self.do_reconcile]),
+                    self.reconcile_output,
+                    line([self.repair_kind, self.repair_plan_id, self.create_repair]),
+                    line([self.export_kind, self.export_path, self.export_btn]),
+                ),
+            ]
+        )
+
+    def _target_view(self, *_):
+        pg = self.backend.value == "postgresql"
+        self.schema.layout.display = "" if pg else "none"
+        self.name.description = "表" if pg else "集合"
+
+    def _history(self, b):
+        def show(page):
+            self.recent.options = [
+                ("选择最近的运行", None),
+                *((f"{r.status.value} · {r.run_id} · 已读 {r.read}", r.run_id) for r in page.items),
+            ]
+
+        self._dispatch(b, lambda: self.service.list_runs(limit=100), show)
+
+    def _choose_run(self, event):
+        if event.new:
+            self.run_id.value = event.new
+
+    def _clone(self, b):
+        rid = self.run_id.value.strip()
+
+        def work():
+            return self.service.get_plan(self.service.get_run(rid).plan_id)
+
+        def open_parent(plan):
+            tid = plan.payload["target_identity"]
+            self.backend.value = tid["backend"]
+            self.database.value = tid["database"]
+            self.schema.value = tid.get("schema") or "public"
+            self.name.value = tid["name"]
+            self.input.value = ""
+            self.observation.value = plan.observation_id
+            self.parent_plan.value = plan.plan_id
+            self._load(self.load)
+
+        self._dispatch(b, work, open_parent)
+
     def _listen(self, w, fn):
         w.observe(fn, names="value")
         self.listeners.append((w, fn, False))
 
     def detach(self):
         self.active = False
+        self.grid.detach()
         self._stop_polling()
         for w, fn, is_button in self.listeners:
             if is_button:
@@ -285,6 +399,7 @@ class _Panel:
 
     def _source_changed(self, *_):
         self.draft = None
+        self.grid.load(None)
         self.summary.value = ""
         self._refresh()
         self._invalidate()
@@ -314,6 +429,8 @@ class _Panel:
         return self._connection()
 
     def _parse_budget(self):
+        if self.all_records.value:
+            return None
         raw = self.max_records.value.strip()
         if not raw or raw.lower() in ("none", "all") or raw == "全部":
             return None
@@ -361,9 +478,7 @@ class _Panel:
             try:
                 if current():
                     if error:
-                        self.status.value = (
-                            f"操作失败（{escape(type(error).__name__)}），请检查输入与连接"
-                        )
+                        self.status.value = f"操作失败（{escape(type(error).__name__)}），请检查输入与连接"
                     else:
                         self.status.value = ""
                         accept(value)
@@ -419,35 +534,44 @@ class _Panel:
         i = draft.inspection
         parts = i.binding["partitions"]
         info = [i.dataset_id, i.observation_id, i.engine_version, i.mode, i.rows_profiled, len(parts)]
-        self.summary.value = _pre(
-            _text(info + [[(p["partition_id"], p["original_path"], p["path"]) for p in parts]])
+        self.summary.value = (
+            f"<b>{escape(str(i.dataset_id))}</b> · {escape(i.mode)} · {i.rows_profiled:,} 行 · "
+            f"{len(i.columns)} 列 · {len(parts)} 分片"
+            "<details><summary>观测和文件路径</summary>"
+            + _pre(_text(info + [[(p["partition_id"], p["original_path"], p["path"]) for p in parts]]))
+            + "</details>"
         )
         if warnings:
             self.summary.value += _pre("请复核字段建议：" + "、".join(warnings))
         if i.mode == "sample":
             self.summary.value += "Sample 只读浏览与预览，不能审批"
+        elif not i.registered:
+            self.summary.value += "当前台账没有此观测，请切换至原 Probe 台账后再审批。"
         self.muting = True
         try:
-            self.key.value = _text(draft.id_rule or {"mode": "generated"})
+            self.quarantine.value = draft.quarantine_write_errors
             self.tokens.value = _text(draft.null_tokens)
             self.conflicts.value = draft.check_conflicts
             self.invalid.value = draft.on_invalid
             self.functions.value = draft.functions
-            self.derived.value = _text(draft.derived)
+            self.derived.value = _text(self.rules.load(draft))
             self.indexes.value = _text(draft.indexes)
         finally:
             self.muting = False
+        self.grid.load(draft)
         self._refresh()
         self._invalidate()
 
     def _refresh(self, *_):
         options = []
         if self.draft:
-            facts = self.draft.inspection.fields
+            facts = self.grid.facts
             for i, f in enumerate(self.draft.fields):
                 name = f["source"]
                 fact = facts[name]
-                risk = any(fact.get("risk_counts", {}).values()) or (fact.get("nested") or {}).get("limited")
+                risk = any(fact.get("risk_counts", {}).values()) or (fact.get("nested") or {}).get(
+                    "limited"
+                )
                 if self.filter.value == "有风险" and not risk:
                     continue
                 if (
@@ -456,9 +580,8 @@ class _Panel:
                 ):
                     continue
                 if self.search.value.casefold() in name.casefold():
-                    options.append(
-                        (f"{i}  {name} → {f['path']}   {f['type']}   {f.get('description') or ''}", i)
-                    )
+                    options.append((f"{i + 1} · {name}", i))
+        self.grid.show(i for _, i in options)
         self.selection.options = options
         self._select()
 
@@ -466,18 +589,54 @@ class _Panel:
         self.muting = True
         try:
             indices = self.selection.value
+            self.grid.mark(indices)
             field = self.draft.fields[indices[0]] if self.draft and len(indices) == 1 else {}
             self.editor.value = _text(field)
             self.storage.value = field.get("storage", "preserve")
         finally:
             self.muting = False
 
+    def _toggle_row(self, i, enabled):
+        chosen = set(self.selection.value)
+        if enabled:
+            chosen.add(i)
+        else:
+            chosen.discard(i)
+        self.selection.value = tuple(sorted(chosen))
+
+    def _row_edit(self, i, key, value):
+        # Keep the draft editable even during a rename swap. The same service validates
+        # the entire projection before preview, target inspection and approval.
+        fields = self.draft.fields.copy()
+        fields[i] = self.grid.change(fields[i], key, value)
+        self.draft = replace(self.draft, fields=fields, target=self._target())
+        self.grid.sync(i, fields[i])
+        if self.selection.value == (i,):
+            self._select()
+        self._invalidate()
+
+    def _infer_nulls(self, _):
+        if not self.selection.value:
+            self.status.value = "请先勾选要设置可空性的字段"
+            return
+        fields = self.draft.fields.copy()
+        for i in self.selection.value:
+            fact = self.grid.facts[fields[i]["source"]]
+            fields[i] = dict(fields[i], nullable=bool(fact.get("confirmed_null_count")))
+            self.grid.sync(i, fields[i])
+        self.draft = replace(self.draft, fields=fields)
+        self._select()
+        self._invalidate()
+
     def _edit(self, changes, *, move=False, single=False):
         try:
             indices = self.selection.value
             if not self.draft or single and len(indices) != 1:
                 raise ValueError("选择一个字段")
-            parent = json.loads(self.parent.value) if move else None
+            path = self.parent.value.strip()
+            parent = None
+            if move:
+                parent = json.loads(path) if path.startswith("[") else ([path] if path else [])
             if move and not isinstance(parent, list):
                 raise ValueError("父路径必须为数组")
             draft = replace(self.draft, target=self._target())
@@ -486,6 +645,8 @@ class _Panel:
             self.status.value = _pre(sanitize_text(str(exc), (self.secret.value,)))
             return
         self._invalidate()
+        for i in indices:
+            self.grid.sync(i, self.draft.fields[i])
         self._refresh()
 
     def _snapshot(self):
@@ -504,7 +665,8 @@ class _Panel:
             id_rule=json.loads(self.key.value),
             check_conflicts=self.conflicts.value,
             on_invalid=self.invalid.value,
-            derived=json.loads(self.derived.value),
+            quarantine_write_errors=self.quarantine.value,
+            derived=self.rules.derived(json.loads(self.derived.value)),
             functions=self.functions.value,
             indexes=json.loads(self.indexes.value),
             null_tokens=tuple(json.loads(self.tokens.value)),
@@ -536,6 +698,23 @@ class _Panel:
 
     def _show_examples(self, preview):
         self._render_preview("目标实读", preview)
+
+    def _validate(self, b):
+        draft = self._snapshot()
+
+        def show(result):
+            if result.errors:
+                self.status.value = _pre(sanitize_text("、".join(result.errors), (self.secret.value,)))
+                return
+            count = sum(f["write"] for f in draft.fields)
+            self.status.value = (
+                f"Schema 校验通过 · 写入 {count} 列 · 跳过 {len(draft.fields) - count} 列 · "
+                f"派生 {len(draft.derived)} 列。尚未批准。"
+            )
+            if result.warnings:
+                self.output.value = _pre("请复核字段建议：" + "、".join(result.warnings))
+
+        self._dispatch(b, lambda: self.service.validate_draft(draft), show)
 
     def _preview(self, b):
         draft, options = self._snapshot(), self._options()
@@ -570,8 +749,19 @@ class _Panel:
             groups = {}
             for action in review.changes["ordered_actions"]:
                 groups.setdefault(action["op"], []).append(action)
-            self.output.value = _pre(
-                _text(dict(review.changes, by_operation=groups, ddl=review.ddl, blockers=review.blockers))
+            details = dict(review.changes, by_operation=groups, ddl=review.ddl, blockers=review.blockers)
+            if review.blockers:
+                headline = "阻断审批：" + "、".join(review.blockers)
+            else:
+                headline = "检查通过 · " + (
+                    "，".join(f"{op} × {len(v)}" for op, v in groups.items()) or "无结构变化"
+                )
+            self.output.value = (
+                _pre(headline)
+                + _pre("\n".join(review.ddl))
+                + "<details><summary>目标结构与完整差异</summary>"
+                + _pre(_text(details))
+                + "</details>"
             )
             self.approve.disabled = bool(
                 review.blockers or draft.inspection.mode != "full" or not draft.inspection.registered
@@ -582,6 +772,9 @@ class _Panel:
 
     def _approve(self, b):
         if self.approve.disabled or not self.review:
+            return
+        if not self.reviewer.value.strip():
+            self.status.value = "请先填写审批人，再重新检查目标。"
             return
         self.plan = self.service.approve_plan(
             self._snapshot(),
@@ -677,7 +870,9 @@ class _Panel:
             else:
                 self._stop_polling()
                 if self.connection_mode.value == "direct" and not self.secret.value.strip():
-                    self.status.value = "运行未在执行；若需继续运行、读取目标实读或对账，请重新输入目标连接串"
+                    self.status.value = (
+                        "运行未在执行；若需继续运行、读取目标实读或对账，请重新输入目标连接串"
+                    )
                 else:
                     self.status.value = f"已加载运行（{summary.status.value}）"
 
@@ -765,9 +960,7 @@ class _Panel:
 
         self._dispatch(
             b,
-            lambda: self.service.list_outcomes(
-                run_id, kind=kind, stage=stage, offset=offset, limit=limit
-            ),
+            lambda: self.service.list_outcomes(run_id, kind=kind, stage=stage, offset=offset, limit=limit),
             accept,
             invalidate_on_edit=False,
         )
@@ -795,7 +988,9 @@ class _Panel:
                     dict(
                         outstanding=[list(p) for p in rec.outstanding],
                         outstanding_count=len(rec.outstanding),
-                        conflicts={f"{p.partition_id}#{p.record_index}": v for p, v in rec.conflicts.items()},
+                        conflicts={
+                            f"{p.partition_id}#{p.record_index}": v for p, v in rec.conflicts.items()
+                        },
                         verified=rec.verified,
                         unchecked=rec.unchecked,
                     )
@@ -893,6 +1088,8 @@ def notebook_ui(service, *, jupyter_root=None, probe_result=None, connection=Non
     old = _mounted.get(service)
     if old and old():
         old().detach()
-    panel = _Panel(service, probe_result, connection, jupyter_root=jupyter_root, poll_interval=poll_interval)
+    panel = _Panel(
+        service, probe_result, connection, jupyter_root=jupyter_root, poll_interval=poll_interval
+    )
     _mounted[service] = ref(panel)
     return panel.box
