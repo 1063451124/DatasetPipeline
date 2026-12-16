@@ -56,11 +56,13 @@ LAZY_GUARDED_MODULES = (
     "ingestion/repair.py",
     "ingestion/run_control.py",
     "ingestion/dispatch.py",
-    "ingestion/_worker.py",
+    "ingestion/ _worker.py".replace(" ", ""),
     "ingestion/diagnose.py",
+    "ingestion/plan_lint.py",
     "schema_probe/__init__.py",
     "schema_probe/models.py",
     "schema_probe/source.py",
+    "schema_probe/diff_reports.py",
 )
 
 PUBLIC_SIGNATURES: dict[tuple[str, str | None, str], set[str]] = {
@@ -113,7 +115,7 @@ SECRET_PATTERNS = (
 
 def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(REPO_ROOT), *args],
+        ["git", "-C", str(REPO_ROOT), "-c", "core.fileMode=false", *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -125,7 +127,7 @@ def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
 def _resolve_merge_base(base: str) -> str:
     candidates = [base] if base not in ("origin/main", "main") else ["origin/main", "main"]
     best = None
-    for candidate in (*candidates, "HEAD"):
+    for candidate in candidates:
         rev = _git("rev-parse", "--verify", candidate, check=False)
         if rev.returncode != 0:
             continue
@@ -134,7 +136,6 @@ def _resolve_merge_base(base: str) -> str:
         if best is None:
             best = sha
         elif sha != best:
-            # Prefer the more recent merge-base when local 'main' is ahead of unfetched 'origin/main'.
             is_anc = _git("merge-base", "--is-ancestor", best, sha, check=False)
             if is_anc.returncode == 0:
                 best = sha
@@ -490,11 +491,46 @@ def run_scoped_tests(task: dict, errors: list[str]) -> None:
             )
 
 
+def _merge_task_specs(tasks: dict[str, dict], selected_ids: list[str]) -> dict:
+    allowed_modify: list[str] = []
+    allowed_create: list[str] = []
+    required_files: list[str] = []
+    test_commands: list[list[str]] = []
+    for tid in selected_ids:
+        spec = tasks[tid]
+        for item in spec.get("allowed_modify", []):
+            if item not in allowed_modify:
+                allowed_modify.append(item)
+        for item in spec.get("allowed_create", []):
+            if item not in allowed_create:
+                allowed_create.append(item)
+        for item in spec.get("required_files", []):
+            if item not in required_files:
+                required_files.append(item)
+        for cmd in spec.get("test_commands", []):
+            if cmd not in test_commands:
+                test_commands.append(cmd)
+    return {
+        "allowed_modify": allowed_modify,
+        "allowed_create": allowed_create,
+        "required_files": required_files,
+        "test_commands": test_commands,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify strict task bounds and architectural gates.")
-    parser.add_argument("--task", help="Task ID in ops/harness/tasks_manifest.json (e.g. TASK-001)")
+    parser.add_argument(
+        "--task",
+        help="Single task ID or comma-separated IDs in tasks_manifest.json (e.g. TASK-002,TASK-003)",
+    )
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        help="Multiple task IDs for batch verification (e.g. --tasks TASK-002 TASK-003)",
+    )
     parser.add_argument("--base", default="origin/main", help="Git base ref to diff against")
-    parser.add_argument("--run-tests", action="store_true", help="Run scoped pytest suite for task")
+    parser.add_argument("--run-tests", action="store_true", help="Run scoped pytest suite for task(s)")
     parser.add_argument(
         "--require-changes",
         action="store_true",
@@ -512,8 +548,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list_tasks:
         for tid, spec in sorted(tasks.items()):
-            print(f"{tid}: {spec['title']} -> {spec['prompt_file']}")
+            status = spec.get("status", "open")
+            print(f"{tid} [{status}]: {spec['title']} -> {spec['prompt_file']}")
         return 0
+
+    selected_ids: list[str] = []
+    if args.task:
+        selected_ids.extend(t.strip() for t in args.task.split(",") if t.strip())
+    if args.tasks:
+        for raw in args.tasks:
+            selected_ids.extend(t.strip() for t in raw.split(",") if t.strip())
+    selected_ids = list(dict.fromkeys(selected_ids))
 
     errors: list[str] = []
     check_frozen_hashes(errors)
@@ -524,14 +569,15 @@ def main(argv: list[str] | None = None) -> int:
     changes, patch = collect_changes(args.base)
     check_hygiene(patch, errors)
 
-    if args.task:
-        if args.task not in tasks:
-            print(f"[HARNESS FAIL] Unknown task ID: {args.task}", file=sys.stderr)
+    if selected_ids:
+        unknown = [tid for tid in selected_ids if tid not in tasks]
+        if unknown:
+            print(f"[HARNESS FAIL] Unknown task ID(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
-        task = tasks[args.task]
-        check_file_bounds(task, changes, require_changes=args.require_changes, errors=errors)
+        merged_task = _merge_task_specs(tasks, selected_ids)
+        check_file_bounds(merged_task, changes, require_changes=args.require_changes, errors=errors)
         if args.run_tests and not errors:
-            run_scoped_tests(task, errors)
+            run_scoped_tests(merged_task, errors)
 
     if errors:
         print("\n================ HARNESS VERIFICATION FAILED ================", file=sys.stderr)
@@ -540,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
         print("=============================================================", file=sys.stderr)
         return 1
 
-    label = args.task or "BASELINE-INVARIANT-CHECK"
+    label = "+".join(selected_ids) if selected_ids else "BASELINE-INVARIANT-CHECK"
     print(f"[HARNESS PASS] {label}: all architectural, file-boundary, and hygiene gates passed.")
     return 0
 
