@@ -102,6 +102,10 @@ class Projection:
                     continue
                 if kind.startswith("array<") and not members and _scalar_kind(kind[6:-1]):
                     continue
+                if members:
+                    # Member rules can override the element type (e.g. array<int32>
+                    # with $/[] typed object); walk without trusting the declared kind.
+                    kind = None
             key = p[0]
             if key in containers:
                 if containers[key] != kind:
