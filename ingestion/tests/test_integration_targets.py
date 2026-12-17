@@ -390,6 +390,9 @@ def test_i02_positions(target, check):
     target.prepare(draft, package_rows=3)
     r = target.execute()
     assert stats(r) == ([8, 2, 3, 3] if check else [8, 2, 6, 0])
+    stages = dict(r.stage_ns)
+    assert stages.keys() == {"read", "transform", "prepare", "write", "control"}
+    assert all(type(ns) is int and ns > 0 for ns in stages.values())
     assert r.outstanding == r.rejected
     assert r.unchecked_skipped == (0 if check else 6)
     docs = target.db.documents()

@@ -223,6 +223,7 @@ class RunSummary:
     budget: int | None
     retry_at: str | None
     parent_run_id: str | None = None
+    stage_ns: tuple[tuple[str, int], ...] = ()
 
 
 class Page(NamedTuple):

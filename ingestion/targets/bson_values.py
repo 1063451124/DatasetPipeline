@@ -39,16 +39,17 @@ def _physical(value, kind, node, long):
 
 
 def _depth(value, level, modern):
-    if isinstance(value, (list, dict)):
-        if level > 100:
-            raise FieldError("BSON_DEPTH", ())
-        if isinstance(value, dict):
-            for k, v in value.items():
-                if k.count(".") >= 255 or not modern and ("." in k or k.startswith("$")):
-                    raise FieldError("INVALID_KEY", (k,))
+    if level > 100:
+        raise FieldError("BSON_DEPTH", ())
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k.count(".") >= 255 or not modern and ("." in k or k.startswith("$")):
+                raise FieldError("INVALID_KEY", (k,))
+            if isinstance(v, (list, dict)):
                 _depth(v, level + 1, modern)
-        else:
-            for v in value:
+    else:
+        for v in value:
+            if isinstance(v, (list, dict)):
                 _depth(v, level + 1, modern)
 
 

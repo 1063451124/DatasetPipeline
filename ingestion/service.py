@@ -26,7 +26,7 @@ from .models import (
     Preview,
     SourcePos,
 )
-from .targets.common import Snapshot, TargetAdapter, projected
+from .targets.common import CONTAINERS, PG_TYPES, Snapshot, TargetAdapter, projected
 
 
 def _samples(rules, run_id, namespace, physical_types, limit, positions, *, selection=None):
@@ -125,6 +125,12 @@ class IngestionService:
 
     def validate_draft(self, draft: PlanDraft, *, python_file=None) -> Validation:
         return review.validate_draft(draft, python_file=python_file)
+
+    @staticmethod
+    def field_types():
+        """Common choices for the form. Advanced rules can use arbitrary array depth."""
+        kinds = (*PG_TYPES, "datetime", *sorted(CONTAINERS))
+        return (*kinds, *(f"array<{k}>" for k in kinds))
 
     def edit_fields(self, draft, indices, *, changes, parent=None):
         return review.edit_fields(draft, indices, changes, parent)
