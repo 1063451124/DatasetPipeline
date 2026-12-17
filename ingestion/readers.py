@@ -372,7 +372,9 @@ class SourceReader:
         import pyarrow.parquet as pq
 
         self.stream = self.path.open("rb")
-        self.file = pq.ParquetFile(self.stream)
+        # Hand pyarrow the path so it uses its C++ file reader; passing a Python
+        # file object forces one GIL-bound read() call per buffer.
+        self.file = pq.ParquetFile(str(self.path))
         if self.file.schema_arrow.names != self.fields:
             raise SourceError("Arrow schema changed")
         if any(self.file.schema.column(i).physical_type == "INT96" for i in range(len(self.file.schema))):
@@ -427,7 +429,7 @@ class SourceReader:
         skip = 0
         if self.batches is None:
             self.batches = self.file.iter_batches(
-                row_groups=[self.group], columns=self.columns, batch_size=self.batch_size, use_threads=False
+                row_groups=[self.group], columns=self.columns, batch_size=self.batch_size, use_threads=True
             )
             skip = self.offset
         for batch in self.batches:
@@ -449,7 +451,7 @@ class SourceReader:
             if self.buffer is None:
                 if self.batches is None:
                     self.batches = self.file.iter_batches(
-                        row_groups=[self.group], columns=self.columns, batch_size=self.batch_size, use_threads=False
+                        row_groups=[self.group], columns=self.columns, batch_size=self.batch_size, use_threads=True
                     )
                     self._batch_cursor_rec = self._group_starts[self.group]
                 for batch in self.batches:

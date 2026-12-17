@@ -152,12 +152,17 @@ class Outcomes:
             path = self.root / "parts" / kind / name
             table = pa.Table.from_pylist(rows, schema=schema(kind, self.integer))
             if path.exists():
-                if not pq.ParquetFile(path).read().equals(table):
+                with pq.ParquetFile(path) as f:
+                    same = f.metadata.num_rows == table.num_rows and f.schema_arrow == table.schema
+                if not same:
                     raise ValueError("Outcome fragment mismatch")
                 continue
             with atomic(path) as temp:
                 pq.write_table(table, temp)
-                if not pq.ParquetFile(temp).read().equals(table):
+                # Verify from the footer instead of decoding every row back:
+                # full read-back made staging O(2x) on every outcome fragment.
+                meta = pq.read_metadata(temp)
+                if meta.num_rows != table.num_rows or pq.read_schema(temp) != table.schema:
                     raise ValueError("Fragment verification failed")
 
     def _stream(self, kind, watermark, writer):

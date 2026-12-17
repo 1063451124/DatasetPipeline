@@ -7,7 +7,7 @@ from functools import lru_cache
 from uuid import UUID, uuid5
 
 from .models import FieldError, Result, canonical, digest
-from .nested import convert_nested, member_tree
+from .nested import RULE, convert_nested, member_tree
 from .temporal import TIME_TYPES, convert_time
 
 GENERATED_V1 = UUID("762999dd-edca-5b3a-89fb-5193009cbd70")
@@ -113,6 +113,252 @@ def scalar(value, rule, path, pg):
         raise FieldError("INVALID_" + kind.upper(), path) from exc
 
 
+class _Slow(Exception):
+    """Fast converter hit a shape or value the general walker must decide."""
+
+
+def _fast_untyped(value, pg):
+    """Happy-path mirror of nested._untyped(text=False); raises _Slow on doubt."""
+    kind = type(value)
+    if kind is bool:
+        return value
+    if kind is str:
+        if pg and "\0" in value:
+            raise _Slow
+        if not value.isascii():
+            try:
+                value.encode("utf-8")
+            except UnicodeError:
+                raise _Slow from None
+        return value
+    if kind is int:
+        if not pg and not -(2**63) <= value < 2**63:
+            raise _Slow
+        return value
+    if kind is float:
+        if not math.isfinite(value):
+            raise _Slow
+        return value
+    if kind is Decimal:
+        if not value.is_finite() or abs(value.adjusted()) > 131072:
+            raise _Slow
+        if pg:
+            if value.adjusted() >= 131072 or value.as_tuple().exponent < -16383:
+                raise _Slow
+            return value
+        f = float(value)
+        if not math.isfinite(f) or Decimal.from_float(f) != value:
+            raise _Slow
+        return f
+    raise _Slow
+
+
+def _fast_slow(value):
+    raise _Slow
+
+
+def _fast_json(value, pg):
+    """Untyped JSON subtree: containers keep keys validated, leaves go through _fast_untyped."""
+    kind = type(value)
+    if value is None:
+        return None
+    if kind is dict:
+        out = {}
+        for key, child in value.items():
+            if type(key) is not str or "\0" in key:
+                raise _Slow
+            if not key.isascii():
+                try:
+                    key.encode("utf-8")
+                except UnicodeError:
+                    raise _Slow from None
+            out[key] = _fast_json(child, pg)
+        return out
+    if kind is list:
+        return [_fast_json(child, pg) for child in value]
+    return _fast_untyped(value, pg)
+
+
+def _fast_converter(rule, pg):
+    """Compile one happy-path tree per field rule; any doubt falls back to convert_nested."""
+    if rule.get("storage") == "item_json_text":
+        return _fast_slow
+    root_type = rule["type"]
+    members = member_tree(rule.get("members", ()))
+    generic = lambda value: _fast_json(value, pg)
+
+    def compile_node(kind, node, depth, nullable):
+        local = node.get(RULE, {})
+        kind = local.get("type", kind)
+        nullable = local.get("nullable", nullable)
+        if kind == "array" or kind.startswith("array<"):
+            if any(isinstance(key, str) for key in node):
+                return _fast_slow
+            inner = kind[6:-1] if kind != "array" else "json"
+            child = compile_node(inner, node.get(None, {}), depth + 1, True)
+
+            def array(value):
+                if value is None:
+                    if not nullable:
+                        raise _Slow
+                    return None
+                if type(value) is not list:
+                    raise _Slow
+                return [child(item) for item in value]
+
+            return array
+        if kind in ("object", "map"):
+            if None in node:
+                return _fast_slow
+            children = {
+                key: compile_node("json", branch, depth + 1, True)
+                for key, branch in node.items()
+                if key is not RULE
+            }
+            missing = []
+            for key, branch in node.items():
+                if key is RULE:
+                    continue
+                policy = branch.get(RULE, {}).get("missing", rule.get("missing", "error"))
+                if policy == "error":
+                    missing.append((key, False, None))
+                elif policy == "null":
+                    missing.append((key, True, children[key]))
+
+            def obj(value):
+                if value is None:
+                    if not nullable:
+                        raise _Slow
+                    return None
+                if type(value) is not dict:
+                    raise _Slow
+                out = {}
+                for key, child in value.items():
+                    if type(key) is not str or "\0" in key:
+                        raise _Slow
+                    if not key.isascii():
+                        try:
+                            key.encode("utf-8")
+                        except UnicodeError:
+                            raise _Slow from None
+                    convert_child = children.get(key, generic)
+                    out[key] = convert_child(child)
+                for key, null_policy, child in missing:
+                    if key in value:
+                        continue
+                    if null_policy:
+                        out[key] = child(None)
+                    else:
+                        raise _Slow
+                return out
+
+            return obj
+        if kind == "json":
+            if not node or node.keys() == {RULE}:
+
+                def json_generic(value):
+                    if value is None:
+                        if not nullable:
+                            raise _Slow
+                        return None
+                    return _fast_json(value, pg)
+
+                return json_generic
+            if None in node:
+                return _fast_slow
+            children = {
+                key: compile_node("json", branch, depth + 1, True)
+                for key, branch in node.items()
+                if key is not RULE
+            }
+            missing = []
+            for key, branch in node.items():
+                if key is RULE:
+                    continue
+                policy = branch.get(RULE, {}).get("missing", rule.get("missing", "error"))
+                if policy == "error":
+                    missing.append((key, False, None))
+                elif policy == "null":
+                    missing.append((key, True, children[key]))
+
+            def json_obj(value):
+                if value is None:
+                    if not nullable:
+                        raise _Slow
+                    return None
+                if type(value) is list:
+                    raise _Slow
+                if type(value) is dict:
+                    out = {}
+                    for key, child in value.items():
+                        if type(key) is not str or "\0" in key:
+                            raise _Slow
+                        if not key.isascii():
+                            try:
+                                key.encode("utf-8")
+                            except UnicodeError:
+                                raise _Slow from None
+                        out[key] = children.get(key, generic)(child)
+                    for key, null_policy, child in missing:
+                        if key in value:
+                            continue
+                        if null_policy:
+                            out[key] = child(None)
+                        else:
+                            raise _Slow
+                    return out
+                if node.keys() - {RULE}:
+                    raise _Slow
+                return _fast_untyped(value, pg)
+
+            return json_obj
+        if kind in TIME_TYPES:
+            if pg and (depth != 1 or not root_type.startswith("array<" + kind + ">")):
+                return _fast_slow
+            leaf = dict(local, type=kind)
+            if not local and "time_policy" in rule:
+                leaf["time_policy"] = rule["time_policy"]
+
+            def time_leaf(value):
+                if value is None:
+                    if not nullable:
+                        raise _Slow
+                    return None
+                try:
+                    return scalar(value, leaf, (), pg)
+                except (ValueError, InvalidOperation, OverflowError, FieldError):
+                    raise _Slow from None
+
+            return time_leaf
+        leaf = dict(local, type=kind)
+        if not local and "time_policy" in rule:
+            leaf["time_policy"] = rule["time_policy"]
+
+        def leaf_fn(value):
+            if value is None:
+                if not nullable:
+                    raise _Slow
+                return None
+            try:
+                result = scalar(value, leaf, (), pg)
+            except (ValueError, InvalidOperation, OverflowError, FieldError):
+                raise _Slow from None
+            if not pg:
+                return _fast_untyped(result, False)
+            return result
+
+        return leaf_fn
+
+    fast = compile_node(root_type, members, 0, rule["nullable"])
+
+    def convert(value):
+        if isinstance(value, str):
+            raise _Slow
+        return fast(value)
+
+    return convert
+
+
 def _projection(rule, pg):
     """Resolve fixed paths, field access and coercion once per plan projection."""
     path = tuple(rule["path"])
@@ -123,11 +369,19 @@ def _projection(rule, pg):
         element = None
         if kind.startswith("array<") and not members and rule.get("storage") != "item_json_text":
             element = _primitive(kind[6:-1], pg)
+        fast = _fast_converter(rule, pg) if element is None else None
 
         def leaf(value, spec, where):
             return scalar(value, spec, where, pg)
 
         def convert(value):
+            # The bound primitive list path is already the cheapest form; the
+            # compiled tree only beats the walker for structured containers.
+            if fast is not None:
+                try:
+                    return fast(value)
+                except _Slow:
+                    pass
             return convert_nested(value, rule, pg, leaf, members, element=element)
     elif kind in TIME_TYPES:
 

@@ -7,6 +7,14 @@
 - [Notebook 字段表格及 Parquet 吞吐改动](https://github.com/1063451124/DatasetPipeline/pull/22) 待审。保留逐字段说明、Schema 校验和 1.3.9 前端对拍。
 - [持续吞吐任务、复现命令、测量与跟进](parquet-throughput.md) 涉及读取、转换与目标写入计时。现场条件为源列主键和「读完剩余数据」。核对时请区分纯读取耗时与已结算行数，不用生产凭据或真实记录作提交证据。
 
+## 2026-12-16 · Hydrogen 接手与代码地图入库
+
+- **角色**：Hydrogen (High) 正式接手外部受控开发，按白名单任务包与 Harness 门禁执行；当前**无进行中分支**，等待项目负责人派发下一条指令。
+- **新增**：[代码地图与工程理解](CODE_MAP.md) —— 覆盖三层职责、端到端数据流、不可破坏契约、协作协议、legacy 对拍与已知缺口，供后续接手者零上下文阅读。
+- **本轮环境实测**（详见代码地图 §8）：Probe full/sample 扫描、报告校验与导出均通过；Ingestion 离线链路 `inspect → draft → validate → preview` 通过；真库回归改用非特权内嵌实例（`pgserver` + 官方 `mongod` 包）搭建，不依赖外部托管库。
+- **接手约束不变**：只改任务白名单文件；不改 `ops/harness/*`、`dataset_catalog/*`、`docs/model_exchange/frozen/*`、`pyproject.toml`；提交前必须取得 `[HARNESS PASS]`；严禁自行合并 `main`。
+>>>>>>> Stashed changes
+
 ## 2026-12-15 · 主干全量收口（Probe v3.1.1 + Ingestion v2 40/40 已合入 `main`）与零上下文任务实验启动
 
 - **当前协作分工**
