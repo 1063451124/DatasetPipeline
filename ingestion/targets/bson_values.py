@@ -132,10 +132,11 @@ class Projection:
                 value = doc.get(key)
                 if isinstance(value, (dict, list)):
                     _depth(value, 2, self.modern, kind)
-            size = len(self.encode(doc))
+            encoded = self.encode(doc)
+            size = len(encoded)
             if size > limit:
                 raise FieldError("BSON_SIZE", ())
-            return result, size
+            return Result(result.source, doc, None, encoded), size
         except FieldError as error:
             return Result(result.source, doc, error), 0
         except (BSONError, OverflowError, UnicodeError, RecursionError):

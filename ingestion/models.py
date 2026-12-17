@@ -255,6 +255,7 @@ class Result:
     source: SourceRow
     document: dict | None
     error: FieldError | None = None
+    raw: bytes | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
