@@ -2,7 +2,6 @@
 
 import json
 import sys
-import threading
 import time
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext
@@ -113,11 +112,6 @@ class MetadataStore:
 
         self.pg = control.mode == "postgres"
         self.control = control
-        # The worker issues two short control updates per package; reconnecting
-        # each time adds TCP/auth round trips to every batch. Reuse one
-        # connection per store, serialized because the service shares the store.
-        self._pg_conn = None
-        self._pg_lock = threading.RLock()
         if not self.pg:
             Path(control.value).parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -163,37 +157,23 @@ class MetadataStore:
         if self.pg:
             import psycopg
 
-            with self._pg_lock:
-                try:
-                    conn = self._pg_conn
-                    if conn is None or conn.closed or conn.broken:
-                        conn = psycopg.connect(self.control.value)
-                        self._pg_conn = conn
-                except psycopg.Error as exc:
-                    state = exc.sqlstate or ""
-                    msg = str(exc).lower()
-                    if (
-                        state.startswith("28")
-                        or "authentication failed" in msg
-                        or ("role " in msg and "does not exist" in msg)
-                        or "no pg_hba.conf" in msg
-                    ):
-                        raise RuntimeError("AUTH") from None
-                    raise RuntimeError(f"Control connection failed ({type(exc).__name__})") from None
-                except Exception as exc:
-                    raise RuntimeError(f"Control connection failed ({type(exc).__name__})") from None
-                try:
-                    with conn as con:
-                        yield lambda sql, args=(): con.execute(sql.replace("?", "%s"), args)
-                except psycopg.Error:
-                    # Drop the connection so a broken socket or aborted session
-                    # cannot poison the next short transaction.
-                    self._pg_conn = None
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    raise
+            try:
+                connection = psycopg.connect(self.control.value)
+            except psycopg.Error as exc:
+                state = exc.sqlstate or ""
+                msg = str(exc).lower()
+                if (
+                    state.startswith("28")
+                    or "authentication failed" in msg
+                    or ("role " in msg and "does not exist" in msg)
+                    or "no pg_hba.conf" in msg
+                ):
+                    raise RuntimeError("AUTH") from None
+                raise RuntimeError(f"Control connection failed ({type(exc).__name__})") from None
+            except Exception as exc:
+                raise RuntimeError(f"Control connection failed ({type(exc).__name__})") from None
+            with connection as con:
+                yield lambda sql, args=(): con.execute(sql.replace("?", "%s"), args)
             return
         import duckdb
 
@@ -291,14 +271,11 @@ class MetadataStore:
             for name in ("package_rows", "max_bytes", "max_document_bytes"):
                 if name not in explicit and name in stored:
                     options[name] = stored[name]
-            # Bytes are the real limit (max_bytes / max_document_bytes); the row cap
-            # only needs to stay above one target write batch for small documents.
-            # Each package pays fixed costs (control-store commit, outcome fragment,
-            # one insert_many / COPY), but read_batch materializes up to package_rows
-            # Python source rows before transform, so a very large row cap multiplies
-            # worker memory on nested columns (and ordered-insert retry suffix length).
-            # 8192 is 2x the old default while staying bounded for 32 GiB hosts.
-            options.setdefault("package_rows", 8192)
+            # Keep the default package size unchanged in this change: the
+            # review measured no throughput gain from larger packages and
+            # higher memory/first-progress latency on nested rows. Explicit
+            # options may still request larger packages.
+            options.setdefault("package_rows", 4096)
             options.setdefault("max_bytes", 32 << 20)
             options.setdefault("max_document_bytes", 8 << 20)
             if options["max_document_bytes"] > options["max_bytes"] or (

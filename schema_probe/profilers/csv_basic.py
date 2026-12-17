@@ -1,4 +1,6 @@
 """DuckDB token and exact numeric aggregates for CSV sources."""
+from time import perf_counter
+
 from schema_probe.models import NestedObservation
 from schema_probe.profilers.nested import observe_json
 
@@ -143,7 +145,7 @@ def _query_basic(connection, relation, columns, typed, classification, aggregate
     return cursor
 
 
-def _field_result(name, row, predicates, declarations):
+def _field_result(name, row, predicates, declarations, timings=None):
     counts = row.get("type_counts") or {}
     if counts.get("weak_null_marker"):
         row["count_weak_null"] = counts["weak_null_marker"]
@@ -176,12 +178,15 @@ def _field_result(name, row, predicates, declarations):
     if counts.get("json_object"):
         examples.append(row["nested_json_object"])
     structure = NestedObservation()
+    started = perf_counter()
     for raw in examples:
         if raw is None:
             structure.skipped_cells += 1
             structure.limited = True
         else:
             observe_json(raw, structure)
+    if timings is not None:
+        timings["nested_observe"] = timings.get("nested_observe", 0.0) + perf_counter() - started
     nested.update(
         observed_cells=structure.observed_cells,
         skipped_cells=structure.skipped_cells,
@@ -203,13 +208,22 @@ def _field_result(name, row, predicates, declarations):
     return output
 
 
-def measure_basic(connection, relation, columns, *, evidence_max_chars, declarations):
+def measure_basic(connection, relation, columns, *, evidence_max_chars, declarations, timings=None):
     declared_kinds, typed, classification = _classification(declarations)
     predicates = _predicates()
     aggregates = _aggregates(evidence_max_chars, declared_kinds, predicates)
+    started = perf_counter()
     cursor = _query_basic(connection, relation, columns, typed, classification, aggregates)
     names = [col[0] for col in cursor.description]
     rows = {row[0]: dict(zip(names, row)) for row in cursor.fetchall()}
     total = next(iter(rows.values()))["rows_profiled"] if rows else 0
-    output = {name: _field_result(name, rows.get(name, {}), predicates, declarations) for name in columns}
+    if timings is not None:
+        timings["basic_query"] = timings.get("basic_query", 0.0) + perf_counter() - started
+    output = {}
+    for name in columns:
+        started = perf_counter()
+        output[name] = _field_result(name, rows.get(name, {}), predicates, declarations, timings)
+        if timings is not None:
+            timings["basic_result"] = timings.get("basic_result", 0.0) + perf_counter() - started
+            timings[f"column.{name}"] = timings.get(f"column.{name}", 0.0) + perf_counter() - started
     return {"rows_profiled": total, "fields": output}

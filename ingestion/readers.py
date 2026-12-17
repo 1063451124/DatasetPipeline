@@ -143,9 +143,21 @@ def _requires_arrow_values(dtype, pa):
     return t.is_temporal(dtype) or t.is_map(dtype)
 
 
-def _materialize(batch, columns):
+def _materialize(batch, columns, simple=None):
     import pyarrow as pa
 
+    if not columns:
+        for _ in range(batch.num_rows):
+            yield {}
+        return
+    if simple is None:
+        simple = not any(
+            _requires_arrow_values(batch.schema.field(name).type, pa) for name in columns
+        )
+    if simple:
+        # pyarrow builds one dict per row in C; per-column to_pylist + zip is slower.
+        yield from batch.to_pylist()
+        return
     arrays = []
     for name in columns:
         col = batch.column(name)
@@ -153,10 +165,6 @@ def _materialize(batch, columns):
             arrays.append(_arrow_value(value, pa) for value in col)
         else:
             arrays.append(col.to_pylist())
-    if not arrays:
-        for _ in range(batch.num_rows):
-            yield {}
-        return
     for values in zip(*arrays, strict=True):
         yield dict(zip(columns, values))
 
@@ -372,9 +380,7 @@ class SourceReader:
         import pyarrow.parquet as pq
 
         self.stream = self.path.open("rb")
-        # Hand pyarrow the path so it uses its C++ file reader; passing a Python
-        # file object forces one GIL-bound read() call per buffer.
-        self.file = pq.ParquetFile(str(self.path))
+        self.file = pq.ParquetFile(self.stream)
         if self.file.schema_arrow.names != self.fields:
             raise SourceError("Arrow schema changed")
         if any(self.file.schema.column(i).physical_type == "INT96" for i in range(len(self.file.schema))):
@@ -384,6 +390,11 @@ class SourceReader:
             raise SourceError("Parquet footer count mismatch")
         self.sizes = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
         self.batch_size = batch_size
+        import pyarrow as pa
+        self.simple_materialize = not any(
+            _requires_arrow_values(self.file.schema_arrow.field(name).type, pa)
+            for name in self.columns
+        )
         self.batches = None
         self.buffer = None
         self._buffer_start_rec = None
@@ -473,7 +484,7 @@ class SourceReader:
                 idx += 1
             if self.columns:
                 sub = self.buffer.take([t - b_start for t in chunk_targets])
-                materialized = _materialize(sub, self.columns)
+                materialized = _materialize(sub, self.columns, self.simple_materialize)
             else:
                 materialized = ({} for _ in chunk_targets)
             group_start = self._group_starts[self.group]
@@ -516,7 +527,7 @@ class SourceReader:
             count = min(limit - len(rows), self.buffer.num_rows)
             block = self.buffer.slice(0, count)
             self.buffer = self.buffer.slice(count)
-            for values in _materialize(block, self.columns):
+            for values in _materialize(block, self.columns, self.simple_materialize):
                 rows.append(
                     SourceRow(
                         SourcePos(self.pid, self.next_record),
