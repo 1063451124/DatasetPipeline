@@ -1,6 +1,8 @@
 """Translate the persisted run row to pure state transitions and conditional updates."""
 
+from contextlib import contextmanager
 from dataclasses import replace
+from time import perf_counter_ns
 from datetime import datetime, timezone
 from .state import Counts, State, ACTIVE
 from .models import Status
@@ -85,7 +87,23 @@ class RunControl:
             self.state, pause_requested=record["pause"], revision=record["summary"].revision
         )
 
+    @contextmanager
+    def measure(self, stage):
+        """Accumulate attempted work, including retries, on existing checkpoints only."""
+        started = perf_counter_ns()
+        try:
+            yield
+        finally:
+            elapsed = perf_counter_ns() - started
+            totals = self.stats.setdefault("stage_ns", {})
+            totals[stage] = totals.get(stage, 0) + elapsed
+
     def save(self, new, phase):
+        # Each control write reports through the preceding commit, never write just for timing.
+        with self.measure("control"):
+            self._save(new, phase)
+
+    def _save(self, new, phase):
         counts = new.counts
         self.cursor.update(
             request_id=new.request_id,

@@ -2,7 +2,8 @@
 
 import math
 import re
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, getcontext
+from functools import lru_cache
 from uuid import UUID, uuid5
 
 from .models import FieldError, Result, canonical, digest
@@ -21,32 +22,82 @@ def generated_key(run_id, pos):
     return uuid5(GENERATED_V1, canonical([run_id, *pos])).hex
 
 
-def _integer(value, kind):
+def _integer(value, lower, upper):
     if isinstance(value, str) and INTEGER.fullmatch(value.strip()):
         value = int(value)
-    unsigned = kind.startswith("u")
-    bits = int(kind.split("int")[1])
-    bound = 1 << (bits if unsigned else bits - 1)
-    if type(value) is not int or not (0 if unsigned else -bound) <= value < bound:
+    if type(value) is not int or not lower <= value < upper:
         raise ValueError("Integer range")
     return value
 
 
-def _number(value, places):
-    text = str(value).strip()
-    if not NUMBER.fullmatch(text):
-        raise ValueError("Invalid decimal")
-    number = Decimal(text)
-    if number.adjusted() > 308:
+def _number(value, quantum):
+    if type(value) is float and quantum is None:
+        if not math.isfinite(value):
+            raise ValueError("Non-finite")
+        return 0.0 if value == 0 else value
+    if type(value) is Decimal:
+        number = value
+    else:
+        text = str(value).strip()
+        if type(value) not in (float, int) and not NUMBER.fullmatch(text):
+            raise ValueError("Invalid decimal")
+        number = Decimal(text)
+    if not number.is_finite() or number.adjusted() > 308:
         raise ValueError("Overflow")
-    if places is not None:
-        with localcontext() as ctx:
-            ctx.prec = 320
-            number = number.quantize(Decimal(1).scaleb(-places), rounding=ROUND_DOWN)
+    if quantum is not None:
+        ctx = getcontext().copy()
+        ctx.prec = 320
+        ctx.rounding = ROUND_DOWN
+        number = ctx.quantize(number, quantum)
     result = float(number)
     if not math.isfinite(result) or (not result and number):
         raise ValueError("Unrepresentable float")
     return 0.0 if result == 0 else result
+
+
+def _boolean(value):
+    if type(value) is bool:
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    if type(value) is str:
+        token = value.strip().lower()
+        if token in ("0", "1", "true", "false"):
+            return token in ("1", "true")
+    raise ValueError("Invalid boolean")
+
+
+def _string(value, pg):
+    if type(value) not in (str, int, bool, float, Decimal):
+        raise ValueError("Invalid string")
+    if isinstance(value, (float, Decimal)) and not Decimal(str(value)).is_finite():
+        raise ValueError("Non-finite")
+    text = str(value)
+    if pg and "\0" in text:
+        raise ValueError("NUL")
+    text.encode()
+    return text
+
+
+@lru_cache(maxsize=64)
+def _primitive(kind, pg, places=None):
+    """Bind only type parameters. Never retain source data or conversion results."""
+    if kind == "boolean":
+        return _boolean
+    if kind == "string":
+        return lambda v: _string(v, pg)
+    if kind == "float64":
+        quantum = Decimal((0, (1,), -places)) if places is not None else None
+        return lambda v: _number(v, quantum)
+    if kind in TIME_TYPES:
+        return None
+    if kind.startswith(("int", "uint")):
+        unsigned = kind.startswith("u")
+        bits = int(kind.split("int")[1])
+        upper = 1 << (bits if unsigned else bits - 1)
+        lower = 0 if unsigned else -upper
+        return lambda v: _integer(v, lower, upper)
+    return None
 
 
 def scalar(value, rule, path, pg):
@@ -54,28 +105,46 @@ def scalar(value, rule, path, pg):
     try:
         if kind in TIME_TYPES:
             return convert_time(value, kind, pg, rule.get("time_policy"))
-        if kind == "string" and type(value) in (str, int, bool, float, Decimal):
-            if isinstance(value, (float, Decimal)) and not Decimal(str(value)).is_finite():
-                raise ValueError
-            text = str(value)
-            if pg and "\0" in text:
-                raise ValueError
-            text.encode()
-            return text
-        if kind == "boolean":
-            if type(value) is bool:
-                return value
-            if type(value) in (int, str):
-                token = str(value).strip().lower()
-                if token in ("0", "1", "true", "false"):
-                    return token in ("1", "true")
-        if kind.startswith(("int", "uint")):
-            return _integer(value, kind)
-        if kind == "float64":
-            return _number(value, rule.get("truncate_places"))
-        raise ValueError
+        convert = _primitive(kind, pg, rule.get("truncate_places"))
+        if convert is None:
+            raise ValueError
+        return convert(value)
     except (ValueError, InvalidOperation, OverflowError) as exc:
         raise FieldError("INVALID_" + kind.upper(), path) from exc
+
+
+def _projection(rule, pg):
+    """Resolve fixed paths, field access and coercion once per plan projection."""
+    path = tuple(rule["path"])
+    source = None if "function" in rule or "molecule" in rule else rule["source"]
+    kind = rule["type"]
+    if kind in ("array", "object", "map", "json") or kind.startswith("array<"):
+        members = member_tree(rule.get("members", ()))
+        element = None
+        if kind.startswith("array<") and not members and rule.get("storage") != "item_json_text":
+            element = _primitive(kind[6:-1], pg)
+
+        def leaf(value, spec, where):
+            return scalar(value, spec, where, pg)
+
+        def convert(value):
+            return convert_nested(value, rule, pg, leaf, members, element=element)
+    elif kind in TIME_TYPES:
+
+        def convert(value):
+            return scalar(value, rule, path, pg)
+    else:
+        coerce = _primitive(kind, pg, rule.get("truncate_places"))
+        if coerce is None:
+            raise ValueError(f"Unsupported scalar type: {kind}")
+
+        def convert(value):
+            try:
+                return coerce(value)
+            except (ValueError, InvalidOperation, OverflowError) as exc:
+                raise FieldError("INVALID_" + kind.upper(), path) from exc
+
+    return rule, path, source, convert
 
 
 def _molecule(text, path):
@@ -96,12 +165,10 @@ def _molecule(text, path):
 class Transform:
     def __init__(self, rules, functions, run_id=None):
         self.id = rules["id_rule"]
-        self.fields = [
-            (f, member_tree(f.get("members", ())))
-            for f in [*rules["fields"], *rules["derived"]]
-            if f.get("write", True)
-        ]
         self.pg = rules["target_identity"]["backend"] == "postgresql"
+        self.fields = [
+            _projection(f, self.pg) for f in [*rules["fields"], *rules["derived"]] if f.get("write", True)
+        ]
         self.nulls = frozenset(rules["policies"]["null_tokens"])
         self.functions = functions
         self.run_id = run_id
@@ -143,24 +210,22 @@ class Transform:
                 return molecules[name][rule.get("molecule", "SMILES")]
             return row.values[name]
 
-        def leaf(value, rule, path):
-            return scalar(value, rule, path, self.pg)
-
         path = ()
         try:
             if row.error:
                 raise FieldError(row.error, ())
             doc = {"_id": self._key(row, resolve), "run_id": self.run_id}
-            for rule, members in self.fields:
-                path = tuple(rule["path"])
-                value = self._null(resolve(rule, path))
+            for rule, path, source, convert in self.fields:
+                raw = row.values[source] if source is not None else resolve(rule, path)
+                value = self._null(raw)
                 if value is None:
                     if not rule["nullable"]:
                         raise FieldError("NULL", path)
-                elif rule["type"] in ("array", "object", "map", "json") or rule["type"].startswith("array<"):
-                    value = convert_nested(value, rule, self.pg, leaf, members)
                 else:
-                    value = leaf(value, rule, path)
+                    value = convert(value)
+                if len(path) == 1:
+                    doc[path[0]] = value
+                    continue
                 target = doc
                 for key in path[:-1]:
                     target = target.setdefault(key, {})

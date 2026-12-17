@@ -210,3 +210,19 @@ def test_local_schema_check_no_connection_and_derived_round_trip(reviewed):
     assert p._snapshot().id_rule == {"mode": "source", "source": "x3", "type": "integer"}
     p.rules.mode.value = "generated"
     assert p.rules.column.disabled and p._snapshot().id_rule == {"mode": "generated"}
+
+
+def test_run_panel_explains_settled_read_and_stage_times(reviewed):
+    from dataclasses import replace
+    from ingestion.models import RunSummary, Status
+
+    panel, _ = reviewed
+    prior = RunSummary(
+        "run", "plan", 2, Status.RUNNING, None, "settled",
+        1000, 999, 1, 0, 16, 0, 0, None, None,
+    )
+    panel._render_run(prior)
+    assert "已结算" in panel.run_status.value and "累计耗时" not in panel.run_status.value
+    panel._render_run(replace(prior, stage_ns=(("read", 125_000_000), ("transform", 1_500_000_000))))
+    assert "源读取 0.125s" in panel.run_status.value
+    assert "转换 1.500s" in panel.run_status.value

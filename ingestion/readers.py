@@ -135,7 +135,12 @@ def _requires_arrow_values(dtype, pa):
     t = pa.types
     while t.is_list(dtype) or t.is_large_list(dtype) or t.is_fixed_size_list(dtype):
         dtype = dtype.value_type
-    return t.is_temporal(dtype) or t.is_map(dtype) or t.is_struct(dtype)
+    if t.is_struct(dtype):
+        # Keep precise ArrowTime, ordered MAP pairs and duplicate-key validation at any depth.
+        return len(set(dtype.names)) != len(dtype) or any(
+            _requires_arrow_values(field.type, pa) for field in dtype
+        )
+    return t.is_temporal(dtype) or t.is_map(dtype)
 
 
 def _materialize(batch, columns):

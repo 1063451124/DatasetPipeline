@@ -4,7 +4,7 @@ import ast
 import json
 import math
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from .models import FieldError, MapEntries
 from .temporal import TIME_TYPES
@@ -110,11 +110,20 @@ def _untyped(value, path, pg, text):
     return value
 
 
-def convert_nested(value, rule, pg, scalar, members):
+def convert_nested(value, rule, pg, scalar, members, *, element=None):
     root = tuple(rule["path"])
     text = rule.get("storage") == "item_json_text"
     if isinstance(value, str):
         value = _parse(value, root, rule.get("list_literal", False))
+
+    # A typed scalar list has no per-index rules or nested keys. Its scalar
+    # converters already enforce signed range, finite values and valid text.
+    # On malformed input use the general walker for exact error codes and paths.
+    if element is not None and type(value) is list:
+        try:
+            return [None if x is None else element(x) for x in value]
+        except (ValueError, InvalidOperation, OverflowError):
+            pass
 
     def visit(v, path, kind, node, nullable=True):
         local = node.get(RULE, {})

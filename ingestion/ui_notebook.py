@@ -440,6 +440,15 @@ class _Panel:
         return value
 
     def _render_run(self, summary):
+        stages = dict(getattr(summary, "stage_ns", ()))
+        labels = (("read", "源读取"), ("transform", "转换"), ("prepare", "编码准备"),
+                  ("write", "目标写入与核对"), ("control", "台账写入"))
+        timings = " · ".join(
+            f"{label} {stages[key] / 1e9:.3f}s" for key, label in labels if key in stages
+        )
+        timing_line = (
+            f"<div>累计耗时（含重试，台账计至上次提交） · {timings}</div>" if timings else ""
+        )
         parent_line = (
             f"<div><b>parent_run_id</b>: {escape(summary.parent_run_id)} (补写运行)</div>"
             if summary.parent_run_id
@@ -452,7 +461,8 @@ class _Panel:
             f"<div><b>status</b>: {escape(summary.status.value)} · "
             f"<b>reason_code</b>: {escape(str(summary.reason_code))} · "
             f"<b>phase</b>: {escape(summary.phase)}</div>"
-            f"<div><b>read</b>: {summary.read} · <b>inserted</b>: {summary.inserted} · "
+            f"{timing_line}"
+            f"<div><b>read</b>: {summary.read}（已结算） · <b>inserted</b>: {summary.inserted} · "
             f"<b>skipped</b>: {summary.skipped} · <b>rejected</b>: {summary.rejected}</div>"
             f"<div><b>未结算 (unsettled)</b>: {summary.unsettled} · "
             f"<b>待处理质量问题 (outstanding)</b>: {summary.outstanding} · "

@@ -895,3 +895,76 @@ def test_f08_member_policy_without_type(preview_case):
     assert service.validate_draft(draft).errors == ("Member time_policy requires an explicit type",)
     with pytest.raises(ValueError, match="time_policy requires an explicit type"):
         service.preview_draft(draft)
+
+
+def test_parquet_long_array_source_key_and_dirty_suffix(tmp_path):
+    path = tmp_path / "arrays.parquet"
+    values = [0, 1] * 1024
+    table = pa.table({
+        "key": ["001", "002", "001", "003"],
+        "v": pa.array([values, values + [2], [None, 1], []], type=pa.list_(pa.int8())),
+    })
+    pq.write_table(table, path, row_group_size=3)
+    convert = transform([field("array<boolean>")], dict(mode="source", type="string", source="key"),
+                        pg=False, nulls=())
+    with SourceReader.open(binding(path, ["key", "v"], 4), batch_size=3) as reader:
+        rows = reader.read_batch(2) + reader.read_batch(2)
+        assert reader.eof
+    a, b, c, d = map(convert, rows)
+    assert a.document["_id"] == c.document["_id"] == "001"
+    assert len(a.document["items"]) == 2048
+    assert all(v is bool(i % 2) for i, v in enumerate(a.document["items"]))
+    assert type(a.source.values["v"][0]) is int
+    assert (b.error.code, b.error.path) == ("INVALID_BOOLEAN", ("items", 2048))
+    assert c.document["items"] == [None, True] and d.document["items"] == []
+
+
+@pytest.mark.parametrize("pg", [False, True])
+@pytest.mark.parametrize("kind,values", [
+    ("boolean", [[True, None, " 0 ", 1], ["false", 1.0], [2], '[{"x":1,"x":2}]']),
+    ("int64", [[-(2**63), 2**63 - 1, None], [0, 2**63], [True], ["01", "-1"]]),
+    ("float64", [[-0.0, 0.1, Decimal("0.123456789012345678901")], [float("inf")],
+                 [None, float("nan")], ["1e-999"]]),
+    ("string", [["", "test", None, "a\0b"], [{"x": 1}], ["\ud800"]]),
+])
+def test_flat_array_matches_member_walker(pg, kind, values):
+    # An explicit nullable member invokes the general visitor with the same leaf semantics.
+    rule = field(f"array<{kind}>")
+    fast = transform([rule], pg=pg)
+    reference = transform([dict(rule, members=[{"path": "$/[]", "type": kind, "nullable": True}])], pg=pg)
+    for value in values:
+        expected, actual = reference(row(value)), fast(row(value))
+        if expected.error:
+            assert (actual.error.code, actual.error.path) == (expected.error.code, expected.error.path)
+        else:
+            assert not actual.error
+            assert repr(actual.document) == repr(expected.document)
+
+
+def test_array_member_policy_and_pg_interval_preserved():
+    convert = transform([field("array<int32>", members=[{"path": "$/[]", "nullable": False}])])
+    error = convert(row([1, None])).error
+    assert (error.code, error.path) == ("NULL", ("items", 1))
+    convert = transform([field("array<interval>")])
+    assert convert(row(["P1D"])).document["items"] == [interval("P1D")]
+
+
+def test_struct_projection_batches_and_precision(tmp_path, monkeypatch):
+    plain = [[{"a.b": [1, None], "v": {"n": 5}}, None], [], None, [{"a.b": [], "v": None}]]
+    path = tmp_path / "structs.parquet"
+    pq.write_table(pa.table({"v": plain}), path, row_group_size=3)
+    with monkeypatch.context() as patch:
+        patch.setattr(readers, "_arrow_value", lambda *args: pytest.fail("scalar walk on plain STRUCT"))
+        with SourceReader.open(binding(path, ["v"], len(plain)), batch_size=3) as reader:
+            rows = reader.read_batch(1) + reader.read_batch(3)
+            assert [r.values["v"] for r in rows] == plain
+    special = pa.array([[{"t": -1, "m": [("same", 1), ("same", 2)]}]],
+                       type=pa.list_(pa.struct([("t", pa.timestamp("ns", "UTC")),
+                                               ("m", pa.map_(pa.string(), pa.int32()))])))
+    batch = pa.record_batch([special], names=["v"])
+    item = next(readers._materialize(batch, ["v"]))["v"][0]
+    assert item["t"] == ArrowTime("timestamp", -1, "ns", "UTC")
+    assert isinstance(item["m"], MapEntries) and item["m"] == [("same", 1), ("same", 2)]
+    dup = pa.StructArray.from_arrays([pa.array([1]), pa.array([2])], names=["x", "x"])
+    with pytest.raises(SourceError, match="Duplicate STRUCT"):
+        next(readers._materialize(pa.record_batch([dup], names=["v"]), ["v"]))

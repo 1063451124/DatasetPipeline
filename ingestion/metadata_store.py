@@ -326,6 +326,7 @@ class MetadataStore:
             budget,
             stats.get("retry_at"),
             row[11],
+            tuple(sorted(stats.get("stage_ns", {}).items())),
         )
 
     def get_run(self, run_id):

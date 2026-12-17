@@ -2,6 +2,7 @@
 
 import shutil
 import time
+from time import perf_counter_ns
 from collections import Counter
 from dataclasses import replace
 from uuid import uuid4
@@ -29,18 +30,24 @@ def packages(reader, control, writer, transform, policies):
     while pending or control.state.remaining() and not reader.eof:
         limit = pending["rows"] if pending else min(writer.max_rows, control.state.remaining())
         start = reader.cursor
-        source = reader.read_batch(limit)
+        with control.measure("read"):
+            source = reader.read_batch(limit)
         if pending and len(source) != limit:
             raise SourceError("PENDING_RANGE")
         batch = []
         size = 0
+        totals = control.stats["stage_ns"]
         for row in source:
+            started = perf_counter_ns()
             result = transform(row)
+            converted = perf_counter_ns()
+            totals["transform"] = totals.get("transform", 0) + converted - started
             if result.error and policies["on_invalid"] == "stop":
                 if batch:
                     yield start, _position(reader.binding, row.pos.record_index), batch, False
                 raise SourceError("INVALID_ROW")
             result, length = writer.prepare(result)
+            totals["prepare"] = totals.get("prepare", 0) + perf_counter_ns() - converted
             if batch and size + length > writer.max_bytes:
                 if pending:
                     raise SourceError("PENDING_SIZE")
@@ -127,7 +134,8 @@ class Pipeline:
         if not stop:
             stop = (len(rows), None)
             try:
-                stop = writer.write_batch(rows, done, recover=recover)
+                with c.measure("write"):
+                    stop = writer.write_batch(rows, done, recover=recover)
             except ConnectionError:
                 self._receipts(done)
                 if recover:
