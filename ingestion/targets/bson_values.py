@@ -38,9 +38,17 @@ def _physical(value, kind, node, long):
     return value
 
 
-def _depth(value, level, modern):
+def _scalar_kind(kind):
+    return not (kind in ("array", "object", "map", "json") or kind.startswith("array<"))
+
+
+def _depth(value, level, modern, kind=None):
     if level > 100:
         raise FieldError("BSON_DEPTH", ())
+    # A typed array of scalars was already validated leaf by leaf by transform;
+    # nothing below it can be a container, so skip the per-element walk.
+    if kind and kind.startswith("array<") and _scalar_kind(kind[6:-1]):
+        return
     if isinstance(value, dict):
         for k, v in value.items():
             if k.count(".") >= 255 or not modern and ("." in k or k.startswith("$")):
@@ -48,9 +56,10 @@ def _depth(value, level, modern):
             if isinstance(v, (list, dict)):
                 _depth(v, level + 1, modern)
     else:
+        inner = kind[6:-1] if kind and kind.startswith("array<") else None
         for v in value:
             if isinstance(v, (list, dict)):
-                _depth(v, level + 1, modern)
+                _depth(v, level + 1, modern, inner)
 
 
 class Projection:
@@ -71,6 +80,39 @@ class Projection:
             if r.get("storage") != "item_json_text"
             and ("int64" in r["type"] or any("int64" in m.get("type", "") for m in r.get("members", ())))
         ]
+        # Validate static top-level keys once instead of walking the whole document
+        # on every row; only container-valued fields need a runtime depth walk.
+        self.key_error = None
+        seen = []
+        for k in ("_id", "run_id", *(p[0] for p in self.paths)):
+            if k in seen:
+                continue
+            seen.append(k)
+            if k.count(".") >= 255 or not modern and ("." in k or k.startswith("$")):
+                self.key_error = FieldError("INVALID_KEY", (k,))
+                break
+        containers = {}
+        for p, r in self.paths.items():
+            if len(p) > 1:
+                kind = None
+            else:
+                kind = r["type"]
+                members = r.get("members", ())
+                if not (kind in ("array", "object", "map", "json") or kind.startswith("array<")):
+                    continue
+                if kind.startswith("array<") and not members and _scalar_kind(kind[6:-1]):
+                    continue
+                if members:
+                    # Member rules can override the element type (e.g. array<int32>
+                    # with $/[] typed object); walk without trusting the declared kind.
+                    kind = None
+            key = p[0]
+            if key in containers:
+                if containers[key] != kind:
+                    containers[key] = None
+            else:
+                containers[key] = kind
+        self.containers = tuple(containers.items())
 
     def prepare(self, result, limit):
         from bson.errors import BSONError
@@ -84,7 +126,12 @@ class Projection:
             for path, kind, node in self.casts:
                 parent = get(doc, path[:-1])
                 parent[path[-1]] = _physical(parent[path[-1]], kind, node, self.long)
-            _depth(doc, 1, self.modern)
+            if self.key_error is not None:
+                raise self.key_error
+            for key, kind in self.containers:
+                value = doc.get(key)
+                if isinstance(value, (dict, list)):
+                    _depth(value, 2, self.modern, kind)
             size = len(self.encode(doc))
             if size > limit:
                 raise FieldError("BSON_SIZE", ())

@@ -31,6 +31,9 @@ class OrderedWriter:
         self.projection = projection
         self.compare = policies["check_conflicts"]
         self.quarantine = policies["quarantine_write_errors"]
+        # Mongo accepts one insert_many up to maxWriteBatchSize docs and
+        # maxMessageSizeBytes (16 MiB on 3.6+) per message; leave 16 KiB for
+        # command overhead. Prefer the server's limits over tiny client defaults.
         self.max_rows = min(options["package_rows"], hello["maxWriteBatchSize"])
         self.max_bytes = min(options["max_bytes"], hello["maxMessageSizeBytes"] - 16384)
         self.document_limit = options["max_document_bytes"]

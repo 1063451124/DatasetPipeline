@@ -260,47 +260,64 @@ class MetadataStore:
         for name, value in options.items():
             if type(value) is not int or value < (0 if name == "max_rejected" else 1):
                 raise ValueError("Invalid run option")
-        options.setdefault("package_rows", 4096)
-        options.setdefault("max_bytes", 32 << 20)
-        options.setdefault("max_document_bytes", 8 << 20)
-        if options["max_document_bytes"] > options["max_bytes"] or (
-            document_limit is not None and options["max_document_bytes"] > document_limit
-        ):
-            raise ValueError("Invalid document budget")
-        if selection is not None:
-            if not selection or not parent_run_id:
-                raise ValueError("Repair run requires parent_run_id and non-empty selection")
-            options.update(
-                expected=len(selection),
-                format_version=2,
-                repair=True,
-                selection_digest=digest(canonical([list(p) for p in selection])),
-            )
-            cursor = {"partition_id": selection[0].partition_id, "record_index": selection[0].record_index}
-            reason = "REPAIR"
-        else:
-            options.update(expected=sum(p["expected_rows"] for p in parts), format_version=2)
-            cursor = {"partition_id": parts[0]["partition_id"], "record_index": 1}
-            reason = "NEW"
+        explicit = set(options)
         with self._session(write=True) as q:
-            q(
-                """INSERT INTO metadata.ingestion_runs (run_id,plan_id,parent_run_id,create_request_id,status,
-                 reason_code,options_json,cursor_and_schema_json,stats_and_error_json,created_at,updated_at)
-                 VALUES (?,?,?,?,'prepared',?,?,?,?,now(),now()) ON CONFLICT DO NOTHING""",
-                (
-                    uuid4().hex,
-                    plan_id,
-                    parent_run_id,
-                    request_id,
-                    reason,
-                    _encode(options, self.pg),
-                    _encode(cursor, self.pg),
-                    "{}",
-                ),
-            )
-            row = q(
+            existing = q(
                 f"SELECT {RUN} FROM metadata.ingestion_runs r WHERE create_request_id=?", [request_id]
             ).fetchone()
+            stored = _decode(existing[5], self.pg) if existing is not None else {}
+            # Idempotent replay: omitted options inherit the frozen run's values
+            # so a changed default never turns the same request into a conflict.
+            for name in ("package_rows", "max_bytes", "max_document_bytes"):
+                if name not in explicit and name in stored:
+                    options[name] = stored[name]
+            # Keep the default package size unchanged in this change: the
+            # review measured no throughput gain from larger packages and
+            # higher memory/first-progress latency on nested rows. Explicit
+            # options may still request larger packages.
+            options.setdefault("package_rows", 4096)
+            options.setdefault("max_bytes", 32 << 20)
+            options.setdefault("max_document_bytes", 8 << 20)
+            if options["max_document_bytes"] > options["max_bytes"] or (
+                document_limit is not None and options["max_document_bytes"] > document_limit
+            ):
+                raise ValueError("Invalid document budget")
+            if selection is not None:
+                if not selection or not parent_run_id:
+                    raise ValueError("Repair run requires parent_run_id and non-empty selection")
+                options.update(
+                    expected=len(selection),
+                    format_version=2,
+                    repair=True,
+                    selection_digest=digest(canonical([list(p) for p in selection])),
+                )
+                cursor = {"partition_id": selection[0].partition_id, "record_index": selection[0].record_index}
+                reason = "REPAIR"
+            else:
+                options.update(expected=sum(p["expected_rows"] for p in parts), format_version=2)
+                cursor = {"partition_id": parts[0]["partition_id"], "record_index": 1}
+                reason = "NEW"
+            if existing is None:
+                q(
+                    """INSERT INTO metadata.ingestion_runs (run_id,plan_id,parent_run_id,create_request_id,status,
+                     reason_code,options_json,cursor_and_schema_json,stats_and_error_json,created_at,updated_at)
+                     VALUES (?,?,?,?,'prepared',?,?,?,?,now(),now()) ON CONFLICT DO NOTHING""",
+                    (
+                        uuid4().hex,
+                        plan_id,
+                        parent_run_id,
+                        request_id,
+                        reason,
+                        _encode(options, self.pg),
+                        _encode(cursor, self.pg),
+                        "{}",
+                    ),
+                )
+                row = q(
+                    f"SELECT {RUN} FROM metadata.ingestion_runs r WHERE create_request_id=?", [request_id]
+                ).fetchone()
+            else:
+                row = existing
             if (
                 not row
                 or row[1] != plan_id

@@ -52,11 +52,18 @@ def _kind(dtype) -> str:
     return "typed"
 
 
-def _scalar(connection, relation: str, column: str, dtype, partition_id: str, limit: int) -> FieldObservation:
+def _add(timings, key, started):
+    if timings is not None:
+        timings[key] = timings.get(key, 0.0) + perf_counter() - started
+
+
+def _scalar(connection, relation: str, column: str, dtype, partition_id: str, limit: int,
+            timings=None) -> FieldObservation:
     name = ident(column)
     kind = _kind(dtype)
     finite = f" AND isfinite({name})" if kind == "float" else ""
     is_blob = dtype.id in {"blob", "interval"} or kind in {"json_object", "map"}
+    started = perf_counter()
     if is_blob:
         row = connection.execute(f"SELECT count(*), count({name}) FROM {relation}").fetchone()
         rows, present = row
@@ -76,6 +83,7 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
             f"SELECT count(*), count({name}), {minimum}, {maximum} FROM {relation}"
         ).fetchone()
         low_text, high_text = low, high
+    _add(timings, "scalar_base", started)
     counts = {kind: present} if present else {}
     if rows - present:
         counts["strong_null_marker"] = rows - present
@@ -88,6 +96,7 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
                 metric = str(value) if isinstance(value, (Decimal, date, datetime, time)) else value
                 obs.evidence.append(evidence(text, kind, partition_id, label, metric, limit, native=True))
     if kind == "float":
+        started = perf_counter()
         nonfinite = connection.execute(
             f"SELECT count(*) FROM {relation} WHERE {name} IS NOT NULL AND NOT isfinite({name})"
         ).fetchone()[0]
@@ -100,7 +109,9 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
             item = evidence(value, kind, partition_id, "nonfinite_float", None, limit, native=True)
             item.severity = "observation"
             obs.evidence.append(item)
+        _add(timings, "float_nonfinite", started)
     if kind in {"json_object", "map"} and present:
+        started = perf_counter()
         raw = connection.execute(
             f"SELECT CASE WHEN length(to_json({name})) <= {MAX_CELL_CHARS} "
             f"THEN to_json({name}) END FROM {relation} WHERE {name} IS NOT NULL LIMIT 1"
@@ -110,12 +121,17 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
             obs.nested.limited = True
         else:
             obs.nested = observe_json(raw)
+        _add(timings, "nested_observe", started)
     if kind == "boolean":
+        started = perf_counter()
         obs.bool_true_count = connection.execute(f"SELECT count(*) FROM {relation} WHERE {name}").fetchone()[0]
         obs.bool_false_count = present - obs.bool_true_count
+        _add(timings, "bool_counts", started)
     if kind in {"integer", "decimal"}:
+        started = perf_counter()
         obs.numeric, numeric_evidence = _numeric(connection, relation, name, kind, partition_id, limit)
         obs.evidence.extend(numeric_evidence)
+        _add(timings, "numeric_envelope", started)
     return obs
 
 
@@ -164,12 +180,15 @@ def _numeric(connection, relation: str, name: str, kind: str,
     return numeric, cells
 
 
-def _array(connection, relation: str, column: str, dtype, partition_id: str, limit: int) -> FieldObservation:
+def _array(connection, relation: str, column: str, dtype, partition_id: str, limit: int,
+           timings=None) -> FieldObservation:
     name = ident(column)
+    started = perf_counter()
     rows, count, empty, lengths, low, high = connection.execute(f"""
         SELECT count(*), count({name}), count(*) FILTER (WHERE len({name}) = 0),
                coalesce(sum(len({name})), 0), min(len({name})), max(len({name})) FROM {relation}
     """).fetchone()
+    _add(timings, "array_lengths", started)
     counts = {"json_array": count} if count else {}
     if rows - count:
         counts["strong_null_marker"] = rows - count
@@ -180,6 +199,7 @@ def _array(connection, relation: str, column: str, dtype, partition_id: str, lim
                                       "minimum": None, "maximum": None})
     element_type = dtype.children[0][1]
     if count:
+        started = perf_counter()
         raw = connection.execute(
             f"SELECT CASE WHEN length(to_json({name})) <= {MAX_CELL_CHARS} "
             f"THEN to_json({name}) END FROM {relation} WHERE {name} IS NOT NULL LIMIT 1"
@@ -189,8 +209,12 @@ def _array(connection, relation: str, column: str, dtype, partition_id: str, lim
             result.nested.limited = True
         else:
             observe_json(raw, result.nested)
+        _add(timings, "array_observe_json", started)
     if _kind(element_type) == "integer":
+        started = perf_counter()
         _integer_array(connection, relation, name, result, partition_id, limit)
+        _add(timings, "array_integer_width", started)
+    started = perf_counter()
     for selector, length in (("min", low), ("max", high)):
         if length is not None:
             text, original_length = connection.execute(
@@ -201,6 +225,7 @@ def _array(connection, relation: str, column: str, dtype, partition_id: str, lim
                 text, "json_array", partition_id, original_length, len(text) < original_length,
                 [f"array_length_{selector}"], "boundary", length, "native_value_as_text",
             ))
+    _add(timings, "array_boundary_evidence", started)
     return result
 
 
@@ -236,7 +261,11 @@ def profile_parquet_partition(connection, relation: str, columns: list[str], par
                               evidence_max_chars: int = 512, progress=None) -> PartitionSummary:
     validate_args(sample_percent, evidence_max_chars)
     temporary = f"probe_parquet_{uuid4().hex}"
-    timings = {"sample_materialize": 0.0, "scalar_profile": 0.0, "array_profile": 0.0, "text_profile": 0.0}
+    timings = {"sample_materialize": 0.0, "scalar_profile": 0.0, "array_profile": 0.0, "text_profile": 0.0,
+               "describe_schema": 0.0, "row_count": 0.0, "scalar_base": 0.0, "numeric_envelope": 0.0,
+               "float_nonfinite": 0.0, "bool_counts": 0.0, "nested_observe": 0.0,
+               "array_lengths": 0.0, "array_observe_json": 0.0, "array_integer_width": 0.0,
+               "array_boundary_evidence": 0.0, "cleanup": 0.0}
     if sample_percent is not None:
         started = perf_counter()
         connection.execute(f'CREATE TEMP TABLE "{temporary}" AS SELECT * FROM {relation} '
@@ -246,9 +275,13 @@ def profile_parquet_partition(connection, relation: str, columns: list[str], par
     try:
         if progress:
             progress(phase='scan')
+        started = perf_counter()
         described = connection.execute(f"DESCRIBE SELECT * FROM {relation}").fetchall()
         types = {row[0]: duckdb.sqltype(row[1]) for row in described}
+        timings["describe_schema"] = perf_counter() - started
+        started = perf_counter()
         rows = connection.execute(f"SELECT count(*) FROM {relation}").fetchone()[0]
+        timings["row_count"] = perf_counter() - started
         fields = {}
         text_columns = [name for name in columns if _kind(types[name]) in {"text", "json"}]
         if text_columns:
@@ -258,7 +291,7 @@ def profile_parquet_partition(connection, relation: str, columns: list[str], par
         for name in columns:
             dtype = types[name]
             kind = _kind(dtype)
-            started = perf_counter()
+            column_started = perf_counter()
             if kind in {"text", "json"}:
                 fields[name] = text_fields[name]
                 for item in fields[name].evidence:
@@ -266,13 +299,18 @@ def profile_parquet_partition(connection, relation: str, columns: list[str], par
                 fields[name].native = {"type": str(dtype), "kind": kind, "logical_type": _logical(dtype),
                                        "minimum": None, "maximum": None}
             elif kind == "json_array":
-                fields[name] = _array(connection, relation, name, dtype, partition_id, evidence_max_chars)
-                timings["array_profile"] += perf_counter() - started
+                fields[name] = _array(connection, relation, name, dtype, partition_id,
+                                      evidence_max_chars, timings)
+                timings["array_profile"] += perf_counter() - column_started
             else:
-                fields[name] = _scalar(connection, relation, name, dtype, partition_id, evidence_max_chars)
-                timings["scalar_profile"] += perf_counter() - started
+                fields[name] = _scalar(connection, relation, name, dtype, partition_id,
+                                       evidence_max_chars, timings)
+                timings["scalar_profile"] += perf_counter() - column_started
+            timings[f"column.{name}"] = timings.get(f"column.{name}", 0.0) + perf_counter() - column_started
         return PartitionSummary(partition_id, rows, fields, stages_seconds=timings,
                                 type_counts={n: f.type_counts for n, f in fields.items()})
     finally:
         if sample_percent is not None:
+            started = perf_counter()
             connection.execute(f'DROP TABLE "{temporary}"')
+            timings["cleanup"] += perf_counter() - started
