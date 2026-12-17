@@ -13,7 +13,6 @@
 - **新增**：[代码地图与工程理解](CODE_MAP.md) —— 覆盖三层职责、端到端数据流、不可破坏契约、协作协议、legacy 对拍与已知缺口，供后续接手者零上下文阅读。
 - **本轮环境实测**（详见代码地图 §8）：Probe full/sample 扫描、报告校验与导出均通过；Ingestion 离线链路 `inspect → draft → validate → preview` 通过；真库回归改用非特权内嵌实例（`pgserver` + 官方 `mongod` 包）搭建，不依赖外部托管库。
 - **接手约束不变**：只改任务白名单文件；不改 `ops/harness/*`、`dataset_catalog/*`、`docs/model_exchange/frozen/*`、`pyproject.toml`；提交前必须取得 `[HARNESS PASS]`；严禁自行合并 `main`。
->>>>>>> Stashed changes
 
 ## 2026-12-15 · 主干全量收口（Probe v3.1.1 + Ingestion v2 40/40 已合入 `main`）与零上下文任务实验启动
 
