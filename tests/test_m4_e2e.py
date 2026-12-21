@@ -258,6 +258,44 @@ def test_native_integer_overflow_and_single_aggregation():
     assert {item.reasons[0] for item in evidence} == {"exact_integer_digits_max", "exact_fraction_digits_max"}
 
 
+def test_uhugeint_empty_and_all_overflow_never_leak_into_int128_bounds():
+    import duckdb
+    from schema_probe.profilers.parquet import _numeric
+
+    class Counter:
+        def __init__(self, connection):
+            self.connection = connection
+            self.calls = 0
+
+        def execute(self, sql):
+            self.calls += 1
+            return self.connection.execute(sql)
+
+    connection = duckdb.connect()
+    connection.execute("CREATE TABLE huge_empty (x UHUGEINT)")
+    counter = Counter(connection)
+    numeric, _ = _numeric(counter, "huge_empty", '"x"', "integer", "part-1", 512)
+    assert numeric.observed_numeric == 0
+    assert numeric.integer_min128 is None
+    assert numeric.integer_max128 is None
+    assert numeric.int128_overflow_count == 0
+    assert counter.calls == 1
+
+    connection.execute("CREATE TABLE huge_overflow (x UHUGEINT)")
+    connection.execute(
+        "INSERT INTO huge_overflow VALUES "
+        "('170141183460469231731687303715884105728'::UHUGEINT), "
+        "('170141183460469231731687303715884105729'::UHUGEINT)"
+    )
+    counter = Counter(connection)
+    numeric, _ = _numeric(counter, "huge_overflow", '"x"', "integer", "part-2", 512)
+    assert numeric.observed_numeric == 2
+    assert numeric.integer_min128 is None
+    assert numeric.integer_max128 is None
+    assert numeric.int128_overflow_count == 2
+    assert counter.calls == 1
+
+
 def test_published_report_recovers_after_catalog_error(options, monkeypatch):
     from schema_probe import runner
 

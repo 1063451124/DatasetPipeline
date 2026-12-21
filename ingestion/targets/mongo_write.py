@@ -134,7 +134,7 @@ class OrderedWriter:
             todo = [i for i in todo if i not in done]
         groups = None
         while todo:
-            docs = [rows[i].raw if rows[i].raw is not None else rows[i].document for i in todo]
+            docs = [rows[i].document for i in todo]
             count, reason, detail = self._insert(docs)
             for i in todo[:count]:
                 done[i] = Outcome(rows[i], "inserted")

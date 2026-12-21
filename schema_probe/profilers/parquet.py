@@ -129,20 +129,33 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
         _add(detail, "bool_counts", started)
     if kind in {"integer", "decimal"}:
         started = perf_counter()
+        # Only signed/unsigned integer types that are provably within signed 128-bit
+        # range can reuse the base aggregate extrema; UHUGEINT may exceed 2^127 - 1
+        # and must go through try_cast so overflow is reported instead of leaked.
+        extrema = ({"low": low, "high": high}
+                   if kind == "integer" and dtype.id in _NATIVE_INT128_TYPES else {})
         obs.numeric, numeric_evidence = _numeric(
-            connection, relation, name, kind, partition_id, limit, low=low, high=high
+            connection, relation, name, kind, partition_id, limit, **extrema
         )
         obs.evidence.extend(numeric_evidence)
         _add(detail, "numeric_envelope", started)
     return obs
 
 
+_NATIVE_INT128_TYPES = frozenset({
+    "tinyint", "smallint", "integer", "bigint", "hugeint",
+    "utinyint", "usmallint", "uinteger", "ubigint",
+})
+
+
 def _numeric(connection, relation: str, name: str, kind: str,
              partition_id: str, limit: int, *, low=None, high=None) -> tuple[NumericEnvelope, list]:
-    # Native integer columns already carry their exact min/max from the base
-    # aggregate; decimal text still needs try_cast. Hoist the casts into tokens
-    # so each token is cast once instead of once per aggregate.
-    if kind == "integer":
+    # Integer extrema are reusable only when the caller supplies native min/max from
+    # a type known to fit in signed 128-bit; decimal, UHUGEINT and direct calls must
+    # try_cast so out-of-range values are counted as overflow. Hoist the casts into
+    # tokens so each token is cast once instead of once per aggregate.
+    native_extrema = kind == "integer" and low is not None and high is not None
+    if native_extrema:
         cast_columns = "NULL::HUGEINT AS huge, try_cast({0} AS DOUBLE) AS dbl".format(name)
         extrema_select = "NULL, NULL, 0::BIGINT"
     else:
@@ -171,11 +184,11 @@ def _numeric(connection, relation: str, name: str, kind: str,
     """
     (count, cast_low, cast_high, overflow, left, right, zeros, ones, left_value, right_value,
      significant, fraction, approximate_min, approximate_max) = connection.execute(query).fetchone()
-    if kind == "integer":
+    if native_extrema:
         cast_low, cast_high, overflow = low, high, 0
     numeric = NumericEnvelope(
-        observed_numeric=count, integer_min128=low if kind == "integer" else None,
-        integer_max128=high if kind == "integer" else None,
+        observed_numeric=count, integer_min128=cast_low if kind == "integer" else None,
+        integer_max128=cast_high if kind == "integer" else None,
         int128_overflow_count=overflow if kind == "integer" else 0,
         exact_integer_digits_max=left, exact_fraction_digits_max=right,
         significant_digits_max=significant, fraction_digits_max=fraction,
