@@ -100,6 +100,9 @@ class Projection:
                 members = r.get("members", ())
                 if not (kind in ("array", "object", "map", "json") or kind.startswith("array<")):
                     continue
+                if r.get("storage") == "item_json_text":
+                    # Runtime output is a list[str] of compact JSON text.
+                    continue
                 if kind.startswith("array<") and not members and _scalar_kind(kind[6:-1]):
                     continue
                 if members:

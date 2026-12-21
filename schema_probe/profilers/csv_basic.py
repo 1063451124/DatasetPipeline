@@ -145,7 +145,7 @@ def _query_basic(connection, relation, columns, typed, classification, aggregate
     return cursor
 
 
-def _field_result(name, row, predicates, declarations, timings=None):
+def _field_result(name, row, predicates, declarations, detail=None):
     counts = row.get("type_counts") or {}
     if counts.get("weak_null_marker"):
         row["count_weak_null"] = counts["weak_null_marker"]
@@ -185,8 +185,8 @@ def _field_result(name, row, predicates, declarations, timings=None):
             structure.limited = True
         else:
             observe_json(raw, structure)
-    if timings is not None:
-        timings["nested_observe"] = timings.get("nested_observe", 0.0) + perf_counter() - started
+    if detail is not None:
+        detail["nested_observe"] = detail.get("nested_observe", 0.0) + perf_counter() - started
     nested.update(
         observed_cells=structure.observed_cells,
         skipped_cells=structure.skipped_cells,
@@ -208,7 +208,7 @@ def _field_result(name, row, predicates, declarations, timings=None):
     return output
 
 
-def measure_basic(connection, relation, columns, *, evidence_max_chars, declarations, timings=None):
+def measure_basic(connection, relation, columns, *, evidence_max_chars, declarations, detail=None):
     declared_kinds, typed, classification = _classification(declarations)
     predicates = _predicates()
     aggregates = _aggregates(evidence_max_chars, declared_kinds, predicates)
@@ -217,13 +217,15 @@ def measure_basic(connection, relation, columns, *, evidence_max_chars, declarat
     names = [col[0] for col in cursor.description]
     rows = {row[0]: dict(zip(names, row)) for row in cursor.fetchall()}
     total = next(iter(rows.values()))["rows_profiled"] if rows else 0
-    if timings is not None:
-        timings["basic_query"] = timings.get("basic_query", 0.0) + perf_counter() - started
+    if detail is not None:
+        detail["basic_query"] = detail.get("basic_query", 0.0) + perf_counter() - started
     output = {}
     for name in columns:
         started = perf_counter()
-        output[name] = _field_result(name, rows.get(name, {}), predicates, declarations, timings)
-        if timings is not None:
-            timings["basic_result"] = timings.get("basic_result", 0.0) + perf_counter() - started
-            timings[f"column.{name}"] = timings.get(f"column.{name}", 0.0) + perf_counter() - started
+        output[name] = _field_result(name, rows.get(name, {}), predicates, declarations, detail)
+        if detail is not None:
+            elapsed = perf_counter() - started
+            detail["basic_result"] = detail.get("basic_result", 0.0) + elapsed
+            # Per-column figure covers result assembly only; shared SQL is basic_query.
+            detail[f"column_result.{name}"] = detail.get(f"column_result.{name}", 0.0) + elapsed
     return {"rows_profiled": total, "fields": output}

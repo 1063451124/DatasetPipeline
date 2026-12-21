@@ -871,10 +871,10 @@ def test_e04_100k_sparse_repair_performance_benchmark(tmp_path):
         materialized_rows = 0
         orig_mat = rd_mod._materialize
 
-        def count_mat(batch, cols):
+        def count_mat(batch, cols, *args):
             nonlocal materialized_rows
             materialized_rows += batch.num_rows
-            return orig_mat(batch, cols)
+            return orig_mat(batch, cols, *args)
 
         res_pq = run_probe([str(pq_path)], tmp_path / "p_pq", catalog=str(tmp_path / "m.duckdb"), dataset_name="perf_pq")
         svc = IngestionService(control=Control.local(tmp_path / "m.duckdb"), work_root=tmp_path)

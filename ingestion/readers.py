@@ -151,11 +151,12 @@ def _materialize(batch, columns, simple=None):
             yield {}
         return
     if simple is None:
-        simple = not any(
-            _requires_arrow_values(batch.schema.field(name).type, pa) for name in columns
-        )
-    if simple:
+        simple = not any(_requires_arrow_values(batch.column(name).type, pa) for name in columns)
+    schema = getattr(batch, "schema", None)
+    if simple and schema is not None and list(schema.names) == list(columns):
         # pyarrow builds one dict per row in C; per-column to_pylist + zip is slower.
+        # Only safe when the batch holds exactly the projected columns: a request
+        # for a literal "a.b" can come back with an unrelated top-level struct.
         yield from batch.to_pylist()
         return
     arrays = []

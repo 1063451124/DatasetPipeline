@@ -94,7 +94,7 @@ def measure_numeric(
     *,
     evidence_max_chars: int,
     declarations: dict[str, dict],
-    timings: dict[str, float] | None = None,
+    detail: dict[str, float] | None = None,
 ) -> dict:
     if not columns:
         return {}
@@ -128,12 +128,12 @@ def measure_numeric(
         cols=cols, relation=relation, numeric_regex=numeric_regex,
         is_integer=is_integer, exact_extrema=exact_extrema,
     ))
-    if timings is not None:
-        timings["numeric_query"] = timings.get("numeric_query", 0.0) + perf_counter() - started
+    if detail is not None:
+        detail["numeric_query"] = detail.get("numeric_query", 0.0) + perf_counter() - started
     started = perf_counter()
     results = _numeric_results(cursor, evidence_max_chars, declarations)
-    if timings is not None:
-        timings["numeric_result"] = timings.get("numeric_result", 0.0) + perf_counter() - started
+    if detail is not None:
+        detail["numeric_result"] = detail.get("numeric_result", 0.0) + perf_counter() - started
     return results
 
 

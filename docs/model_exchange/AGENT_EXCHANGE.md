@@ -2,6 +2,12 @@
 
 > 本文件传递当前主干状态、角色分工与外部任务派发入口。新指令置顶，历史记录压缩归档。以项目负责人（Kevin）最终拍板、Antigravity 的需求收口与评审放行结论及 GitHub `main` 现场为准。
 
+## 2026-12-21 · PR #23 / #24 评审修复
+
+- [PR #23 `perf/ingestion-package-and-nested-fastpath`](https://github.com/1063451124/DatasetPipeline/pull/23)：按评审意见收口——编译式嵌套转换单源（`ingestion/nested.py::compile_nested`，`ingestion/transform.py` 删除重复实现）；`create_run` 回到 main 的 `ON CONFLICT DO NOTHING` + 严格比较；`_materialize` 仅在批次列与投影一致时走 `to_pylist` 快路径；`bson_values` 跳过 `item_json_text` 容器检查；`rejects` 单次打开 footer；probe 细粒度计时移出 v5 报告（`stages_seconds` 恢复 main 的固定键），改由运行目录旁路文件 `probe_timings.json` 输出（resume 时合并保留）。
+- [PR #24 `perf/ingestion-aggressive-review`](https://github.com/1063451124/DatasetPipeline/pull/24)：回退 raw BSON；修复 `_numeric` 整数分支对 HUGEINT 溢出范围的误判（仅对可证明落在 128 位内的整数类型复用 native min/max）；保留整数数组 witness 与 numeric cast 提升；已 rebase 到收口后的 #23。
+- [PR #25 `feat/service-api-wrapper`](https://github.com/1063451124/DatasetPipeline/pull/25)：搁置，不合并也不撤销。
+
 ## 2026-12-17 · PR #22 审查与现场复测
 
 - [Notebook 字段表格及 Parquet 吞吐改动](https://github.com/1063451124/DatasetPipeline/pull/22) 待审。保留逐字段说明、Schema 校验和 1.3.9 前端对拍。

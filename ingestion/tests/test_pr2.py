@@ -78,10 +78,10 @@ def test_f02_materialize_once(tmp_path, monkeypatch, packages):
     real = readers._materialize
     counts = []
 
-    def measure(block, names):
+    def measure(block, names, *args):
         counts.append(block.num_rows)
         assert block.schema.names == ["i"]
-        yield from real(block, names)
+        yield from real(block, names, *args)
 
     monkeypatch.setattr(readers, "_materialize", measure)
     with SourceReader.open(b, projection=["i"], batch_size=3000) as r:
@@ -968,3 +968,51 @@ def test_struct_projection_batches_and_precision(tmp_path, monkeypatch):
     dup = pa.StructArray.from_arrays([pa.array([1]), pa.array([2])], names=["x", "x"])
     with pytest.raises(SourceError, match="Duplicate STRUCT"):
         next(readers._materialize(pa.record_batch([dup], names=["v"]), ["v"]))
+
+
+def test_f02_materialize_keeps_projection_boundary():
+    # A literal "a.b" column and a STRUCT "a" can coexist; requesting only the
+    # literal must never emit the struct, even when the caller pre-set simple.
+    batch = pa.record_batch([pa.array([1, 2]), pa.array([{"b": 9}, {"b": 8}])], names=["a.b", "a"])
+    assert list(readers._materialize(batch, ["a.b"])) == [{"a.b": 1}, {"a.b": 2}]
+    assert list(readers._materialize(batch, ["a.b"], True)) == [{"a.b": 1}, {"a.b": 2}]
+    assert list(readers._materialize(batch, ["a"], True)) == [{"a": {"b": 9}}, {"a": {"b": 8}}]
+
+
+@pytest.mark.parametrize("pg", [False, True])
+def test_compiled_nested_matches_general_walker(pg):
+    from ingestion import transform as tf
+    from ingestion.models import FieldError
+    from ingestion.nested import Fallback, compile_nested, convert_nested, member_tree
+
+    rule = field("array<object>", members=[
+        {"path": "$/[]/x", "type": "int32", "nullable": False},
+        {"path": "$/[]/y", "type": "string", "missing": "null"},
+        {"path": "$/[]/z", "type": "json"},
+    ])
+    leaf = lambda v, spec, where: tf.scalar(v, spec, where, pg)
+    members = member_tree(rule["members"])
+    compiled = compile_nested(rule, pg, tf._primitive)
+    values = [
+        [{"x": 1, "z": {"a": [1, Decimal("1.5")]}}, {"x": 2, "y": "s", "z": None}],
+        [{"x": "3"}],
+        [{"x": None}],
+        [{"x": 1, "y": 2, "z": {"k": "中"}}],
+        [{"x": 1, "z": {"bad": float("nan")}}],
+        "not a list",
+        None,
+        [1],
+    ]
+    for value in values:
+        try:
+            expected = convert_nested(value, rule, pg, leaf, members)
+        except FieldError as exc:
+            expected = ("error", exc.code, exc.path)
+        try:
+            actual = compiled(value)
+        except Fallback:
+            try:
+                actual = convert_nested(value, rule, pg, leaf, members)
+            except FieldError as exc:
+                actual = ("error", exc.code, exc.path)
+        assert actual == expected

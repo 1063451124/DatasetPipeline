@@ -28,10 +28,11 @@ def _evidence(cells: list[dict], partition_id: str) -> list[EvidenceItem]:
 
 
 def _profile_fields(connection, relation: str, columns: list[str], partition_id: str,
-                    evidence_max_chars: int, timings: dict[str, float] | None = None) -> tuple[int, dict[str, FieldObservation]]:
+                    evidence_max_chars: int, timings: dict[str, float] | None = None,
+                    detail: dict[str, float] | None = None) -> tuple[int, dict[str, FieldObservation]]:
     started = perf_counter()
     measured = measure_basic(connection, relation, columns, evidence_max_chars=evidence_max_chars,
-                             declarations={}, timings=timings)
+                             declarations={}, detail=detail)
     if timings is not None:
         timings["basic_profile"] += perf_counter() - started
     numeric_columns = []
@@ -44,7 +45,7 @@ def _profile_fields(connection, relation: str, columns: list[str], partition_id:
             numeric_columns.append(name)
     started = perf_counter()
     numeric = measure_numeric(connection, relation, numeric_columns,
-                              evidence_max_chars=evidence_max_chars, declarations={}, timings=timings)
+                              evidence_max_chars=evidence_max_chars, declarations={}, detail=detail)
     if timings is not None:
         timings["numeric_profile"] += perf_counter() - started
     fields = {}
@@ -66,12 +67,11 @@ def _profile_fields(connection, relation: str, columns: list[str], partition_id:
 
 def profile_csv_partition(connection, relation: str, columns: list[str], partition_id: str,
                           *, sample_percent: float | None = None,
-                          evidence_max_chars: int = 512, progress=None) -> PartitionSummary:
+                          evidence_max_chars: int = 512, progress=None,
+                          detail: dict[str, float] | None = None) -> PartitionSummary:
     validate_args(sample_percent, evidence_max_chars)
     temporary = f"probe_sample_{uuid4().hex}"
-    timings = {"sample_materialize": 0.0, "basic_profile": 0.0, "numeric_profile": 0.0,
-               "basic_query": 0.0, "basic_result": 0.0, "nested_observe": 0.0,
-               "numeric_query": 0.0, "numeric_result": 0.0, "cleanup": 0.0}
+    timings = {"sample_materialize": 0.0, "basic_profile": 0.0, "numeric_profile": 0.0}
     if sample_percent is not None:
         started = perf_counter()
         connection.execute(
@@ -83,12 +83,14 @@ def profile_csv_partition(connection, relation: str, columns: list[str], partiti
     try:
         if progress:
             progress(phase='scan')
-        rows, fields = _profile_fields(connection, relation, columns, partition_id, evidence_max_chars, timings)
+        rows, fields = _profile_fields(connection, relation, columns, partition_id, evidence_max_chars,
+                                       timings, detail)
     finally:
         if sample_percent is not None:
             started = perf_counter()
             connection.execute(f'DROP TABLE "{temporary}"')
-            timings["cleanup"] += perf_counter() - started
+            if detail is not None:
+                detail["cleanup"] = detail.get("cleanup", 0.0) + perf_counter() - started
     return PartitionSummary(partition_id, rows, fields, stages_seconds=timings, type_counts={
         name: field.type_counts for name, field in fields.items()
     })

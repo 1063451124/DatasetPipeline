@@ -181,13 +181,13 @@ def _checkpoint(path: Path, signature: dict, partition_id: str):
 
 
 def _scan_partition(connection, inputs: PreparedInputs, index: int, mode: str,
-                    sample_percent: float | None, evidence_max_chars: int, progress=None):
+                    sample_percent: float | None, evidence_max_chars: int, progress=None, detail=None):
     snapshot = inputs.snapshots[index]
     parser = inputs.parsers[index]
     profile = profile_csv_partition if parser.format == "csv" else profile_parquet_partition
     return profile(connection, source_relation(snapshot.path, parser), list(inputs.columns),
                    snapshot.partition_id, sample_percent=sample_percent if mode == "sample" else None,
-                   evidence_max_chars=evidence_max_chars, progress=progress)
+                   evidence_max_chars=evidence_max_chars, progress=progress, detail=detail)
 
 
 def _observation(report: ProbeReport, content_id: str, params_id: str, path: Path, payload: dict) -> ProbeObservation:
@@ -366,6 +366,7 @@ def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
              snapshot_id, content_id, params_id, binding, sniff_rows, started_perf, started_at, timings, progress=None):
     started = started_at
     partitions = []
+    partition_details = {}
     stage_started = perf_counter()
     for index, snapshot in enumerate(inputs.snapshots):
         if progress:
@@ -378,11 +379,13 @@ def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
         else:
             print(f"START {snapshot.partition_id}", file=sys.stderr, flush=True)
             verify_file_snapshots((snapshot,))
+            detail = {}
             with _scan_connection(run, threads) as connection:
                 if progress:
-                    part = _scan_partition(connection, inputs, index, mode, percent, limit, progress)
+                    part = _scan_partition(connection, inputs, index, mode, percent, limit, progress, detail)
                 else:
-                    part = _scan_partition(connection, inputs, index, mode, percent, limit)
+                    part = _scan_partition(connection, inputs, index, mode, percent, limit, None, detail)
+            partition_details[snapshot.partition_id] = detail
             verify_file_snapshots((snapshot,))
             _atomic_json(path, {"checkpoint_version": 1, "partition_id": snapshot.partition_id,
                                 "content_fingerprint": content_id, "params_fingerprint": params_id,
@@ -392,6 +395,19 @@ def _execute(inputs, store, run, name, mode, percent, limit, id_inputs, threads,
         if progress:
             progress(shards_done=len(partitions), rows_scanned=sum(p.rows_profiled for p in partitions))
     timings["partitions"] = perf_counter() - stage_started
+    # Fine-grained profiler timings stay out of the v5 report contract; they go
+    # to a side file in the run directory for diagnosis only. Partitions loaded
+    # from checkpoints carry no detail, so merge with what an earlier attempt wrote.
+    if partition_details:
+        timing_path = run / "probe_timings.json"
+        try:
+            stored = json.loads(timing_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stored = None
+        merged = stored.get("partitions") if isinstance(stored, dict) else None
+        merged = dict(merged) if isinstance(merged, dict) else {}
+        merged.update(partition_details)
+        _atomic_json(timing_path, {"partitions": merged})
     stage_started = perf_counter()
     if progress:
         progress(phase="id_check")

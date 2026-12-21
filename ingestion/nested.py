@@ -7,10 +7,14 @@ import re
 from decimal import Decimal, InvalidOperation
 
 from .models import FieldError, MapEntries
-from .temporal import TIME_TYPES
+from .temporal import TIME_TYPES, convert_time
 
 
 RULE = ()  # Path keys are strings, None is the array wildcard.
+
+
+class Fallback(Exception):
+    """Compiled fast path declined; the caller runs convert_nested for exact semantics."""
 
 
 class _Pairs(list):
@@ -110,6 +114,10 @@ def _untyped(value, path, pg, text):
     return value
 
 
+def _missing_policy(branch, rule):
+    return branch.get(RULE, {}).get("missing", rule.get("missing", "error"))
+
+
 def convert_nested(value, rule, pg, scalar, members, *, element=None):
     root = tuple(rule["path"])
     text = rule.get("storage") == "item_json_text"
@@ -195,7 +203,7 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
             for key, branch in node.items():
                 if key == RULE or key in v:
                     continue
-                policy = branch.get(RULE, {}).get("missing", rule.get("missing", "error"))
+                policy = _missing_policy(branch, rule)
                 if policy == "error":
                     raise FieldError("MISSING", (*path, key))
                 if policy == "null":
@@ -206,3 +214,212 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
         return _untyped(v, path, pg, text)
 
     return visit(value, root, rule["type"], members, rule["nullable"])
+
+
+def _fast_untyped(value, pg):
+    try:
+        return _untyped(value, (), pg, False)
+    except FieldError:
+        raise Fallback from None
+
+
+def _fast_key(key, pg):
+    if type(key) is not str or "\0" in key:
+        raise Fallback
+    try:
+        _untyped(key, (), pg, False)
+    except FieldError:
+        raise Fallback from None
+
+
+def _fast_json(value, pg):
+    """Untyped JSON subtree. Native containers are returned unchanged when valid."""
+    kind = type(value)
+    if value is None or kind in (bool, int, float, str, Decimal):
+        return _fast_untyped(value, pg)
+    if kind is dict:
+        changed = None
+        for key, child in value.items():
+            _fast_key(key, pg)
+            converted = _fast_json(child, pg)
+            if converted is not child:
+                if changed is None:
+                    changed = dict(value)
+                changed[key] = converted
+        return value if changed is None else changed
+    if kind is list:
+        changed = None
+        for index, child in enumerate(value):
+            converted = _fast_json(child, pg)
+            if converted is not child:
+                if changed is None:
+                    changed = list(value)
+                changed[index] = converted
+        return value if changed is None else changed
+    raise Fallback
+
+
+def compile_nested(rule, pg, primitive):
+    """Compile a happy-path converter for one structured field rule.
+
+    It mirrors convert_nested but binds leaf primitives once. Any shape or value
+    the compiled tree does not cover raises Fallback; the caller then runs
+    convert_nested, so error codes, paths and missing policies keep one definition.
+    """
+    if rule.get("storage") == "item_json_text":
+        return None
+    root_type = rule["type"]
+    members = member_tree(rule.get("members", ()))
+
+    def slow(value):
+        raise Fallback
+
+    def compile_node(kind, node, depth, nullable):
+        local = node.get(RULE, {})
+        kind = local.get("type", kind)
+        nullable = local.get("nullable", nullable)
+        if kind == "array" or kind.startswith("array<"):
+            if any(isinstance(key, str) for key in node):
+                return slow
+            inner = kind[6:-1] if kind != "array" else "json"
+            child = compile_node(inner, node.get(None, {}), depth + 1, True)
+
+            def array(value):
+                if value is None:
+                    if not nullable:
+                        raise Fallback
+                    return None
+                if type(value) is not list:
+                    raise Fallback
+                return [child(item) for item in value]
+
+            return array
+        if kind in ("object", "map"):
+            if None in node:
+                return slow
+            children = {
+                key: compile_node("json", branch, depth + 1, True)
+                for key, branch in node.items() if key is not RULE
+            }
+            required = []
+            filled = []
+            for key, branch in node.items():
+                if key is RULE:
+                    continue
+                policy = _missing_policy(branch, rule)
+                if policy == "error":
+                    required.append(key)
+                elif policy == "null":
+                    filled.append((key, children[key]))
+
+            def object_node(value):
+                if value is None:
+                    if not nullable:
+                        raise Fallback
+                    return None
+                if type(value) is not dict:
+                    raise Fallback
+                out = {}
+                for key, child in value.items():
+                    _fast_key(key, pg)
+                    convert = children.get(key)
+                    out[key] = _fast_json(child, pg) if convert is None else convert(child)
+                for key in required:
+                    if key not in value:
+                        raise Fallback
+                for key, child in filled:
+                    if key not in value:
+                        out[key] = child(None)
+                return out
+
+            return object_node
+        if kind == "json":
+            keys = [key for key in node if key is not RULE]
+            if not keys:
+                def json_generic(value):
+                    if value is None:
+                        if not nullable:
+                            raise Fallback
+                        return None
+                    return _fast_json(value, pg)
+
+                return json_generic
+            if None in node:
+                return slow
+            children = {key: compile_node("json", node[key], depth + 1, True) for key in keys}
+            required = []
+            filled = []
+            for key in keys:
+                policy = _missing_policy(node[key], rule)
+                if policy == "error":
+                    required.append(key)
+                elif policy == "null":
+                    filled.append((key, children[key]))
+
+            def json_object(value):
+                if value is None:
+                    if not nullable:
+                        raise Fallback
+                    return None
+                if type(value) is dict:
+                    out = {}
+                    for key, child in value.items():
+                        _fast_key(key, pg)
+                        convert = children.get(key)
+                        out[key] = _fast_json(child, pg) if convert is None else convert(child)
+                    for key in required:
+                        if key not in value:
+                            raise Fallback
+                    for key, child in filled:
+                        if key not in value:
+                            out[key] = child(None)
+                    return out
+                raise Fallback
+
+            return json_object
+        if kind in TIME_TYPES:
+            if pg and (depth != 1 or not root_type.startswith("array<" + kind + ">")):
+                return slow
+            policy = local.get("time_policy", rule.get("time_policy"))
+
+            def time_leaf(value):
+                if value is None:
+                    if not nullable:
+                        raise Fallback
+                    return None
+                try:
+                    return convert_time(value, kind, pg, policy)
+                except (ValueError, InvalidOperation, OverflowError):
+                    raise Fallback from None
+
+            return time_leaf
+        convert = primitive(kind, pg, local.get("truncate_places"))
+        if convert is None:
+            return slow
+        if pg:
+            def pg_leaf(value):
+                if value is None:
+                    if not nullable:
+                        raise Fallback
+                    return None
+                try:
+                    return convert(value)
+                except (ValueError, InvalidOperation, OverflowError):
+                    raise Fallback from None
+
+            return pg_leaf
+
+        def leaf(value):
+            if value is None:
+                if not nullable:
+                    raise Fallback
+                return None
+            try:
+                result = convert(value)
+                return _untyped(result, (), pg, False)
+            except (ValueError, InvalidOperation, OverflowError, FieldError):
+                raise Fallback from None
+
+        return leaf
+
+    return compile_node(root_type, members, 0, rule["nullable"])

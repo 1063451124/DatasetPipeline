@@ -161,9 +161,9 @@ class Outcomes:
                 pq.write_table(table, temp)
                 # A freshly written fragment only needs footer verification here;
                 # publish() re-reads and checks order/counts before consolidation.
-                meta = pq.read_metadata(temp)
-                if meta.num_rows != table.num_rows or pq.read_schema(temp) != table.schema:
-                    raise ValueError("Fragment verification failed")
+                with pq.ParquetFile(temp) as fragment:
+                    if fragment.metadata.num_rows != table.num_rows or fragment.schema_arrow != table.schema:
+                        raise ValueError("Fragment verification failed")
 
     def _stream(self, kind, watermark, writer):
         import pyarrow.parquet as pq
