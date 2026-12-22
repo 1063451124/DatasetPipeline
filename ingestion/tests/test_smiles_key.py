@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+from html import unescape
 
 import pytest
 from schema_probe import run_probe
@@ -148,30 +149,309 @@ def test_validate_draft_reports_case_collision_choice_without_changes(smiles_cas
     draft = smiles_draft(service, result, write=True)
     validation = service.validate_draft(draft)
     assert not validation.valid
-    assert any(
-        "Case collision" in error and "raw_smiles" in error and "write=false" in error
-        for error in validation.errors
+    message = "、".join(validation.errors)
+    assert (
+        "Case collision" in message and "raw_smiles" in message and "write=false" in message
     )
+    assert '["smiles"]' in message and '["SMILES"]' in message
+    assert "fields[0]" in message and "derived[0]" in message
     assert draft.fields[0]["path"] == ["smiles"] and draft.fields[0]["write"] is True
     assert draft.derived[0]["path"] == ["SMILES"]
     assert draft.check_conflicts is True
-    with pytest.raises(ValueError, match="raw_smiles"):
+    with pytest.raises(review.PathConflictError, match="raw_smiles") as caught:
         service.preview_draft(draft, limit=1)
+    assert isinstance(caught.value, ValueError)
+    assert caught.value.kind == caught.value.conflict.kind == "case"
+    assert str(caught.value) == caught.value.conflict.message == validation.errors[0]
 
 
-def test_case_collision_helper_handles_shared_prefix_and_write():
-    assert review.case_collision([
+def test_diagnose_paths_handles_shared_prefix_and_write():
+    conflicts = review.diagnose_paths([
         {"path": ["chem", "smiles"], "write": True},
         {"path": ["Chem", "formula"], "write": True},
-    ]) == "chem"
-    assert review.case_collision([
+    ])
+    assert len(conflicts) == 1 and conflicts[0].kind == "case"
+    assert conflicts[0].left.path == ("chem", "smiles")
+    assert conflicts[0].right.path == ("Chem", "formula")
+
+    conflicts = review.diagnose_paths([
         {"path": ["smiles"], "write": True},
         {"path": ["SMILES"]},
-    ]) == "smiles"
-    assert review.case_collision([
+    ])
+    assert len(conflicts) == 1 and conflicts[0].kind == "case"
+    assert (conflicts[0].left.path, conflicts[0].right.path) == (("smiles",), ("SMILES",))
+    assert "Case collision" in conflicts[0].message
+    assert "raw_smiles" not in conflicts[0].message and "write=false" not in conflicts[0].message
+
+    assert review.diagnose_paths([
         {"path": ["smiles"], "write": False},
         {"path": ["SMILES"], "write": True},
-    ]) is None
+    ]) == ()
+
+
+def test_diagnose_paths_distinguishes_duplicate_case_and_parent_child():
+    conflicts = review.diagnose_paths([
+        {"source": "a", "path": ["chem", "smiles"]},
+        {"source": "b", "path": ["chem", "smiles"]},
+    ])
+    assert len(conflicts) == 1 and conflicts[0].kind == "duplicate"
+    left, right = conflicts[0].left, conflicts[0].right
+    assert (left.group, left.index, left.path, left.source, left.molecule) == (
+        "fields", 0, ("chem", "smiles"), "a", None
+    )
+    assert (right.group, right.index, right.path, right.source, right.molecule) == (
+        "fields", 1, ("chem", "smiles"), "b", None
+    )
+
+    conflicts = review.diagnose_paths([
+        {"path": ["chem", "smiles"]},
+        {"path": ["Chem", "formula"]},
+    ])
+    assert len(conflicts) == 1 and conflicts[0].kind == "case"
+    assert conflicts[0].left.path == ("chem", "smiles")
+    assert conflicts[0].right.path == ("Chem", "formula")
+
+    for paths, child in (
+        ((["a"], ["a", "b"]), ("a", "b")),
+        ((["a", "b"], ["a"]), ("a", "b")),
+        ((["a", "b", "c"], ["a"]), ("a", "b", "c")),
+    ):
+        conflicts = review.diagnose_paths([{"path": path} for path in paths])
+        assert len(conflicts) == 1 and conflicts[0].kind == "parent_child"
+        assert conflicts[0].left.path == ("a",) and conflicts[0].right.path == child
+
+
+def test_diagnose_paths_accepts_siblings_dots_nested_system_name_and_skips_write():
+    assert review.diagnose_paths([
+        {"path": ["a", "b"]},
+        {"path": ["a", "c"]},
+        {"path": ["a_b"]},
+        {"path": ["a", "_id"]},
+    ]) == ()
+    assert review.diagnose_paths([{"path": ["a.b"]}, {"path": ["a", "b"]}]) == ()
+    conflicts = review.diagnose_paths([{"path": ["a.b"]}, {"path": ["A.b"]}])
+    assert len(conflicts) == 1 and conflicts[0].kind == "case"
+    assert (conflicts[0].left.path, conflicts[0].right.path) == (("a.b",), ("A.b",))
+    assert review.diagnose_paths(
+        [{"source": "smiles", "path": ["smiles"], "write": False}],
+        [{"molecule": "SMILES", "source": "smiles", "path": ["SMILES"]}],
+    ) == ()
+
+
+def test_format_path_conflict_suggests_raw_smiles_only_for_same_source_smiles():
+    field = review.PathRef("fields", 0, ("smiles",), "smiles", None)
+    derived = review.PathRef("derived", 0, ("SMILES",), "smiles", "SMILES")
+    for left, right in ((field, derived), (derived, field)):
+        for kind in ("duplicate", "case"):
+            conflict = review.PathConflict(kind, left, right)
+            assert conflict.message == review.format_path_conflict(conflict)
+            assert "raw_smiles" in conflict.message and "write=false" in conflict.message
+
+    def generic(kind, left, right):
+        message = review.format_path_conflict(review.PathConflict(kind, left, right))
+        assert "raw_smiles" not in message and "write=false" not in message
+        return message
+
+    other_source = review.PathRef("derived", 0, ("smiles",), "v", "SMILES")
+    generic("duplicate", field, other_source)
+    generic("case", other_source, field)
+    for molecule in ("flat_smiles", "is_flat"):
+        generic("duplicate", field, review.PathRef("derived", 0, ("smiles",), "smiles", molecule))
+        generic("case", review.PathRef("derived", 0, ("smiles",), "smiles", molecule), field)
+    second = review.PathRef("fields", 1, ("SMILES",), "smiles", None)
+    message = generic("case", field, second)
+    assert "Case collision" in message and "fields[0]" in message and "fields[1]" in message
+    function = review.PathRef("derived", 0, ("smiles",), None, None)
+    assert "派生函数规则" in generic("duplicate", field, function)
+    parent = review.PathRef("fields", 0, ("smiles",), "smiles", None)
+    child = review.PathRef("derived", 0, ("smiles", "x"), "smiles", "SMILES")
+    assert "Parent path collision" in generic("parent_child", parent, child)
+    error = review.PathConflictError(review.PathConflict("case", field, derived))
+    assert isinstance(error, ValueError) and error.kind == error.conflict.kind == "case"
+    assert str(error) == error.conflict.message
+
+
+def test_diagnose_paths_smiles_same_source_and_to_dict():
+    conflict = review.diagnose_paths(
+        [{"source": "smiles", "path": ["smiles"]}],
+        [{"molecule": "SMILES", "source": "smiles", "path": ["smiles"]}],
+    )[0]
+    assert conflict.kind == "duplicate"
+    assert conflict.to_dict() == {
+        "kind": "duplicate",
+        "left": {
+            "group": "fields", "index": 0, "path": ["smiles"],
+            "source": "smiles", "molecule": None,
+        },
+        "right": {
+            "group": "derived", "index": 0, "path": ["smiles"],
+            "source": "smiles", "molecule": "SMILES",
+        },
+    }
+    assert "Duplicate path" in conflict.message
+    assert "raw_smiles" in conflict.message and "write=false" in conflict.message
+
+
+def test_diagnose_paths_skips_invalid_and_reserved_items(smiles_case):
+    service, _ = smiles_case
+    assert service.diagnose_paths(None, []) == ()
+    assert service.diagnose_paths([], None) == ()
+    assert service.diagnose_paths(None) == ()
+    invalid = [
+        None,
+        "path",
+        {"path": "a"},
+        {"path": []},
+        {"path": [1]},
+        {"path": ["a", ""]},
+        {"path": ["a\0b"]},
+        {"path": ["a://b"]},
+        {"path": ["_id"]},
+        {"path": ["RUN_ID"]},
+        {"path": ["ok"], "write": False},
+    ]
+    assert service.diagnose_paths(invalid, [None, {"path": ["x", None]}]) == ()
+    assert review.diagnose_paths([
+        {"path": ["a", "b", ""]},
+        {"path": ["a", "b"]},
+    ]) == ()
+
+
+def test_validate_draft_keeps_identifier_and_reserved_checks(smiles_case):
+    service, result = smiles_case
+    draft = smiles_draft(service, result, write=True)
+    draft.derived = []
+    draft.fields[0]["path"] = ["_id"]
+    assert service.validate_draft(draft).errors == ("Reserved system column",)
+    assert service.diagnose_paths(draft.fields, []) == ()
+    draft.fields[0]["path"] = ["a", ""]
+    assert service.validate_draft(draft).errors == ("Invalid identifier",)
+    assert service.diagnose_paths(draft.fields, []) == ()
+
+
+@pytest.mark.parametrize(
+    "fields, derived, kind",
+    [
+        (
+            [
+                {"source": "smiles", "path": ["smiles"]},
+                {"source": "v", "path": ["smiles"]},
+            ],
+            [],
+            "duplicate",
+        ),
+        (
+            [
+                {"source": "smiles", "path": ["smiles"]},
+                {"source": "v", "path": ["SMILES"]},
+            ],
+            [],
+            "case",
+        ),
+        (
+            [
+                {"source": "smiles", "path": ["smiles"]},
+                {"source": "v", "path": ["smiles", "nested"]},
+            ],
+            [],
+            "parent_child",
+        ),
+    ],
+)
+def test_service_diagnose_paths_matches_validation_and_preview(smiles_case, fields, derived, kind):
+    service, result = smiles_case
+    draft = smiles_draft(service, result, write=True)
+    draft.derived = derived
+    for field, patch in zip(draft.fields, fields):
+        field.update(patch)
+    conflicts = service.diagnose_paths(draft.fields, draft.derived)
+    assert len(conflicts) == 1 and conflicts[0].kind == kind
+    conflict = conflicts[0]
+    assert service.validate_draft(draft).errors == (conflict.message,)
+    with pytest.raises(review.PathConflictError) as caught:
+        service.preview_draft(draft, limit=1)
+    assert caught.value.conflict == conflict
+    assert str(caught.value) == conflict.message
+
+
+def test_service_diagnose_paths_accepts_pg_context(smiles_case):
+    service, _ = smiles_case
+    long_name = "a" * 64
+    assert service.diagnose_paths(
+        [{"path": [long_name]}, {"path": [long_name]}], pg=False
+    )[0].kind == "duplicate"
+    assert service.diagnose_paths(
+        [{"path": [long_name]}, {"path": [long_name]}], pg=True
+    ) == ()
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        (["a"], ["a", "b"]),
+        (["a", "b"], ["a"]),
+    ],
+)
+def test_parent_child_paths_guide_on_all_surfaces(smiles_panel, paths):
+    panel, _ = smiles_panel
+    assert panel.rules.mode.value == "generated"
+    panel.draft.fields[0]["path"] = paths[0]
+    panel.draft.fields[1]["path"] = paths[1]
+    panel._invalidate()
+    notice, validated, previewed = _surfaces(panel)
+    for text in (notice, validated, previewed):
+        assert "Parent path collision" in text
+        assert '["a"]' in text and '["a", "b"]' in text
+        assert "fields[0]" in text and "fields[1]" in text
+        assert "raw_smiles" not in text and "write=false" not in text
+        assert "操作失败" not in text and "请检查输入与连接" not in text
+
+
+def test_sibling_and_literal_dot_paths_do_not_conflict_on_any_surface(smiles_panel):
+    panel, _ = smiles_panel
+    panel.draft.fields[0]["path"] = ["a", "b"]
+    panel.draft.fields[1]["path"] = ["a", "c"]
+    panel._invalidate()
+    notice, validated, previewed = _surfaces(panel)
+    assert notice == ""
+    assert "Schema 校验通过" in validated
+    assert "操作失败" not in previewed and "请检查输入与连接" not in previewed
+    assert OCC_AND_CCO_ID in panel.output.value
+
+    panel.draft.fields[0]["path"] = ["a.b"]
+    panel.draft.fields[1]["path"] = ["a", "b"]
+    panel._invalidate()
+    notice, validated, previewed = _surfaces(panel)
+    assert notice == ""
+    assert "Schema 校验通过" in validated
+    assert "操作失败" not in previewed and "请检查输入与连接" not in previewed
+
+
+def test_literal_dot_case_conflict_guides_on_all_surfaces(smiles_panel):
+    panel, _ = smiles_panel
+    panel.draft.fields[0]["path"] = ["a.b"]
+    panel.draft.fields[1]["path"] = ["A.b"]
+    panel._invalidate()
+    notice, validated, previewed = _surfaces(panel)
+    for text in (notice, validated, previewed):
+        assert "Case collision" in text
+        assert '["a.b"]' in text and '["A.b"]' in text
+        assert "fields[0]" in text and "fields[1]" in text
+        assert "raw_smiles" not in text and "write=false" not in text
+        assert "操作失败" not in text and "请检查输入与连接" not in text
+
+
+def test_collision_notice_redacts_secret_from_paths(smiles_panel):
+    panel, _ = smiles_panel
+    panel.secret.value = "postgresql://user:supersecret@db.example:5432/ingestion"
+    panel.draft.fields[0]["source"] = "supersecret"
+    panel.draft.fields[0]["path"] = ["same"]
+    panel.draft.fields[1]["path"] = ["same"]
+    panel._invalidate()
+    notice = unescape(panel.notice.value)
+    assert "Duplicate path" in notice
+    assert "supersecret" not in notice
+    assert "***" in notice
 
 
 def test_non_smiles_case_collision_uses_generic_message(smiles_case):
@@ -182,8 +462,11 @@ def test_non_smiles_case_collision_uses_generic_message(smiles_case):
         field["path"] = ["v"] if field["source"] == "smiles" else ["V"]
     validation = service.validate_draft(draft)
     assert not validation.valid
-    assert "Case collision" in "、".join(validation.errors)
-    assert all("raw_smiles" not in error for error in validation.errors)
+    message = "、".join(validation.errors)
+    assert "Case collision" in message
+    assert '["v"]' in message and '["V"]' in message
+    assert "fields[0]" in message and "fields[1]" in message
+    assert all("raw_smiles" not in error and "write=false" not in error for error in validation.errors)
 
 
 class FixtureService(IngestionService):
@@ -236,6 +519,46 @@ def smiles_panel(smiles_case):
     panel.detach()
 
 
+@pytest.fixture
+def upper_smiles_case(tmp_path):
+    source = tmp_path / "SMILES.csv"
+    with source.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["SMILES", "v"])
+        writer.writerow(["OCC", "same"])
+        writer.writerow(["CCO", "same"])
+        writer.writerow(["invalid", "same"])
+    catalog = tmp_path / "metadata.duckdb"
+    result = run_probe(
+        str(source), tmp_path / "probe", dataset_name="smiles", catalog=str(catalog)
+    )
+    service = FixtureService(control=Control.local(catalog), work_root=tmp_path)
+    return service, result
+
+
+@pytest.fixture
+def upper_smiles_panel(upper_smiles_case):
+    service, result = upper_smiles_case
+    panel = notebook_ui(service, probe_result=result).panel
+    panel.database.value = "demo"
+    panel.name.value = "rows"
+    panel.secret.value = "fixture"
+    panel.reviewer.value = "reviewer"
+    panel.load.click()
+    assert panel.draft
+    yield panel, service
+    panel.detach()
+
+
+def _surfaces(panel):
+    notice = unescape(panel.notice.value)
+    panel.validate.click()
+    validated = unescape(panel.status.value)
+    panel.preview.click()
+    previewed = unescape(panel.status.value)
+    return notice, validated, previewed
+
+
 def test_rule_controls_smiles_labels_and_mode_switch(smiles_panel):
     panel, _ = smiles_panel
     rules = panel.rules
@@ -283,6 +606,30 @@ def test_smiles_preview_panel_is_read_only_and_plan_is_unchanged(smiles_panel):
     assert panel.output.value == ""
 
 
+def test_duplicate_smiles_same_source_guides_choice_on_all_surfaces(upper_smiles_panel):
+    panel, _ = upper_smiles_panel
+    panel.rules.mode.value = "smiles"
+    panel.rules.column.value = "SMILES"
+    panel.rules.source.value = "SMILES"
+    panel.rules.molecules["SMILES"][0].value = True
+    assert panel.conflicts.value is True
+    assert panel.grid.rows[0].name.value == "SMILES"
+    assert panel.rules.molecules["SMILES"][1].value == "SMILES"
+    notice, validated, previewed = _surfaces(panel)
+    for text in (notice, validated, previewed):
+        assert "Duplicate path" in text
+        assert "raw_smiles" in text and "write=false" in text
+        assert "fields[0]" in text and "derived[0]" in text
+        assert text.count('["SMILES"]') == 2
+        assert "操作失败" not in text and "请检查输入与连接" not in text
+    snapshot = panel._snapshot()
+    assert len(snapshot.fields) == 2
+    assert snapshot.fields[0]["path"] == ["SMILES"] and snapshot.fields[0]["write"] is True
+    assert snapshot.derived[0]["path"] == ["SMILES"]
+    assert panel.draft.fields[0]["path"] == ["SMILES"]
+    assert panel.draft.check_conflicts is True
+
+
 def test_case_collision_hint_keeps_user_choice(smiles_panel):
     panel, _ = smiles_panel
     panel.rules.mode.value = "smiles"
@@ -291,30 +638,96 @@ def test_case_collision_hint_keeps_user_choice(smiles_panel):
     assert panel.conflicts.value is True
     assert panel.grid.rows[0].name.value == "smiles"
     assert panel.rules.molecules["SMILES"][1].value == "SMILES"
-    assert "raw_smiles" in panel.notice.value and "write=false" in panel.notice.value
-
-    panel.validate.click()
-    assert "Case collision" in panel.status.value
-    assert "raw_smiles" in panel.status.value and "write=false" in panel.status.value
+    notice, validated, previewed = _surfaces(panel)
+    for text in (notice, validated, previewed):
+        assert "Case collision" in text
+        assert "raw_smiles" in text and "write=false" in text
+        assert '["smiles"]' in text and '["SMILES"]' in text
+        assert "fields[0]" in text and "derived[0]" in text
+        assert "操作失败" not in text and "请检查输入与连接" not in text
     assert panel.draft.fields[0]["path"] == ["smiles"]
     assert panel.draft.fields[0]["write"] is True
     assert panel.rules.molecules["SMILES"][1].value == "SMILES"
-
-    panel.preview.click()
-    assert "Case collision" in panel.status.value
-    assert "raw_smiles" in panel.status.value and "write=false" in panel.status.value
+    assert panel._snapshot().derived[0]["path"] == ["SMILES"]
 
     panel.grid.rows[0].name.value = "raw_smiles"
     assert panel.draft.fields[0]["path"] == ["raw_smiles"]
+    assert panel.notice.value == ""
     panel.validate.click()
     assert "Schema 校验通过" in panel.status.value
+    panel.limit.value = 2
+    panel.preview.click()
+    assert OCC_AND_CCO_ID in panel.output.value
+    assert "操作失败" not in panel.status.value
+    preview = panel.service.preview_draft(panel._snapshot(), limit=2)
+    assert [row.key_preview.document_id for row in preview.rows] == [
+        OCC_AND_CCO_ID, OCC_AND_CCO_ID
+    ]
+    assert len(panel.draft.fields) == 2
+    assert panel.draft.fields[0]["source"] == "smiles"
+    assert panel._snapshot().derived[0]["path"] == ["SMILES"]
 
     panel.grid.rows[0].name.value = "smiles"
     panel.grid.rows[0].write.value = False
+    assert panel.notice.value == ""
     panel.validate.click()
     assert "Schema 校验通过" in panel.status.value
     assert panel.draft.fields[0]["write"] is False
+    assert panel.draft.fields[0]["path"] == ["smiles"]
     assert panel.conflicts.value is True
+    panel.preview.click()
+    assert OCC_AND_CCO_ID in panel.output.value
+    assert "操作失败" not in panel.status.value
+    preview = panel.service.preview_draft(panel._snapshot(), limit=2)
+    assert [row.key_preview.document_id for row in preview.rows] == [
+        OCC_AND_CCO_ID, OCC_AND_CCO_ID
+    ]
+    assert len(panel.draft.fields) == 2
+    assert panel.draft.fields[0]["source"] == "smiles"
+    assert panel._snapshot().derived[0]["path"] == ["SMILES"]
+
+
+def test_generic_case_collision_does_not_suggest_source_column_choice(smiles_panel):
+    panel, _ = smiles_panel
+    assert panel.rules.mode.value == "generated"
+    assert panel._snapshot().derived == []
+    panel.grid.rows[1].name.value = "SMILES"
+    snapshot = panel._snapshot()
+    assert snapshot.fields[0]["path"] == ["smiles"]
+    assert snapshot.fields[1]["path"] == ["SMILES"]
+    notice, validated, previewed = _surfaces(panel)
+    for text in (notice, validated, previewed):
+        assert "Case collision" in text
+        assert '["smiles"]' in text and '["SMILES"]' in text
+        assert "fields[0]" in text and "fields[1]" in text
+        assert "raw_smiles" not in text and "write=false" not in text
+        assert "操作失败" not in text and "请检查输入与连接" not in text
+
+
+def test_duplicate_path_from_different_source_does_not_suggest_skipping(smiles_panel):
+    panel, _ = smiles_panel
+    panel.rules.mode.value = "smiles"
+    panel.rules.column.value = "smiles"
+    panel.rules.source.value = "v"
+    panel.rules.molecules["SMILES"][1].value = "smiles"
+    panel.rules.molecules["SMILES"][0].value = True
+    snapshot = panel._snapshot()
+    assert snapshot.fields[0]["source"] == "smiles"
+    assert snapshot.derived[0] == {
+        "molecule": "SMILES",
+        "source": "v",
+        "path": ["smiles"],
+        "type": "string",
+        "nullable": True,
+    }
+    notice, validated, previewed = _surfaces(panel)
+    for text in (notice, validated, previewed):
+        assert "Duplicate path" in text
+        assert "fields[0]" in text and "derived[0]" in text
+        assert "来源列 v" in text
+        assert text.count('["smiles"]') == 2
+        assert "raw_smiles" not in text and "write=false" not in text
+        assert "操作失败" not in text and "请检查输入与连接" not in text
 
 
 @pytest.fixture(params=["mongodb", "postgresql"])

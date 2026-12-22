@@ -126,6 +126,10 @@ class IngestionService:
     def validate_draft(self, draft: PlanDraft, *, python_file=None) -> Validation:
         return review.validate_draft(draft, python_file=python_file)
 
+    def diagnose_paths(self, fields, derived=(), *, pg=False):
+        """Return path conflicts for the current form draft without normalizing or touching storage."""
+        return review.diagnose_paths(fields, derived, pg=pg)
+
     @staticmethod
     def field_types():
         """Common choices for the form. Advanced rules can use arbitrary array depth."""

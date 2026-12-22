@@ -9,17 +9,9 @@ SMILES_HINT = (
     "SMILES 保留立体信息，flat_smiles 去除立体信息。"
     "「预览草案」只读并排显示原始值、实际参与哈希的规范 SMILES 与最终 _id，不写入业务字段。</small>"
 )
-CASE_COLLISION_HINT = (
-    "目标路径大小写冲突（Case collision）：可把原始 SMILES 列的目标路径改名为 raw_smiles，"
-    "或把该列设为不写出（write=false，跳过原列写入）。不会自动改名、删列或关闭冲突检查。"
-)
-CASE_COLLISION_GENERIC = (
-    "目标路径大小写冲突（Case collision）：请调整冲突字段的目标路径，使其不因大小写折叠而重复。"
-    "不会自动改名、删列或关闭冲突检查。"
-)
 MOLECULE_HINT = (
     "<small>派生字段仅按需写出，不影响主键计算。SMILES 保留立体信息；flat_smiles 去除立体信息；"
-    "is_flat 表示两者相同。若原始列目标路径与派生目标路径大小写冲突，"
+    "is_flat 表示两者相同。若原始列目标路径与同源 SMILES 派生字段重名或仅大小写不同，"
     "请把原始列目标路径改名为 raw_smiles，或把原列设为不写出（write=false，跳过原列写入）。</small>"
 )
 

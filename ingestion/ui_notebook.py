@@ -9,9 +9,9 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary, ref
 
 from .models import Connection, SourcePos, Status, Target, sanitize_text
-from .review import case_collision
+from .review import PathConflictError, format_path_conflict
 from .ui_fields import FieldGrid
-from .ui_rules import CASE_COLLISION_GENERIC, CASE_COLLISION_HINT, RuleControls
+from .ui_rules import RuleControls
 
 _mounted = WeakKeyDictionary()
 _ACTIVE = (Status.RUNNING, Status.RETRY_WAIT)
@@ -25,13 +25,9 @@ def _pre(value):
     return "<pre>" + escape(str(value)) + "</pre>"
 
 
-def _collision_status(message):
-    return CASE_COLLISION_HINT if "raw_smiles" in message else CASE_COLLISION_GENERIC
-
-
-def _error_status(error):
-    if isinstance(error, ValueError) and str(error).startswith("Case collision"):
-        return _pre(_collision_status(str(error)))
+def _error_status(error, secret=None):
+    if isinstance(error, PathConflictError):
+        return _pre(sanitize_text(format_path_conflict(error.conflict), (secret,) if secret else ()))
     return f"操作失败（{escape(type(error).__name__)}），请检查输入与连接"
 
 
@@ -437,10 +433,12 @@ class _Panel:
             derived = self.rules.derived(json.loads(self.derived.value))
         except (ValueError, TypeError):
             return ""
-        segment = case_collision([*self.draft.fields, *derived])
-        if segment is None:
-            return ""
-        return CASE_COLLISION_HINT if segment == "smiles" else CASE_COLLISION_GENERIC
+        conflicts = self.service.diagnose_paths(
+            self.draft.fields, derived, pg=self.backend.value != "mongodb"
+        )
+        return "；".join(
+            escape(sanitize_text(conflict.message, (self.secret.value,))) for conflict in conflicts
+        )
 
     def _target(self):
         if self.backend.value == "mongodb":
@@ -516,7 +514,7 @@ class _Panel:
             try:
                 if current():
                     if error:
-                        self.status.value = _error_status(error)
+                        self.status.value = _error_status(error, self.secret.value)
                     else:
                         self.status.value = ""
                         accept(value)
@@ -681,11 +679,11 @@ class _Panel:
             self.draft = self.service.edit_fields(draft, indices, changes=changes, parent=parent)
         except (ValueError, KeyError, TypeError) as exc:
             message = (
-                _collision_status(str(exc))
-                if isinstance(exc, ValueError) and str(exc).startswith("Case collision")
-                else sanitize_text(str(exc), (self.secret.value,))
+                format_path_conflict(exc.conflict)
+                if isinstance(exc, PathConflictError)
+                else str(exc)
             )
-            self.status.value = _pre(message)
+            self.status.value = _pre(sanitize_text(message, (self.secret.value,)))
             return
         self._invalidate()
         for i in indices:
@@ -775,11 +773,7 @@ class _Panel:
 
         def show(result):
             if result.errors:
-                errors = [
-                    _collision_status(error) if error.startswith("Case collision") else error
-                    for error in result.errors
-                ]
-                self.status.value = _pre(sanitize_text("、".join(errors), (self.secret.value,)))
+                self.status.value = _pre(sanitize_text("、".join(result.errors), (self.secret.value,)))
                 return
             count = sum(f["write"] for f in draft.fields)
             self.status.value = (

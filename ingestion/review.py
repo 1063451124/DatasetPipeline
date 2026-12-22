@@ -4,8 +4,9 @@ import os
 import re
 import tempfile
 from collections import defaultdict
-from dataclasses import asdict, replace
+from dataclasses import asdict, field, replace
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from . import functions, probe_adapter
@@ -85,47 +86,169 @@ def _name(name, pg):
     _require(not pg or len(name.encode()) <= 63, "PostgreSQL identifier truncation")
 
 
-CASE_COLLISION = "Case collision"
-CASE_COLLISION_SMILES = (
-    "Case collision：目标路径大小写冲突；请把原始 SMILES 列的目标路径改名为 raw_smiles，"
-    "或将原列设为不写出（write=false，跳过原列写入）"
+PathKind = Literal["duplicate", "case", "parent_child"]
+_PATH_TITLES = {
+    "duplicate": "路径重名（Duplicate path）",
+    "case": "路径大小写冲突（Case collision）",
+    "parent_child": "父子路径冲突（Parent path collision）",
+}
+_PATH_DETAILS = {
+    "duplicate": "两处写出路径完全相同",
+    "case": "两处写出路径仅大小写不同",
+    "parent_child": "一条写出路径是另一条的前缀",
+}
+_PATH_CHOICE = (
+    "；可将原始 SMILES 列的目标路径改名为 raw_smiles，或将该列设为不写出"
+    "（write=false，跳过原列写入）。不会自动改名、删列或关闭冲突检查。"
+)
+_PATH_ADJUST = (
+    "；请调整其中一条规则的目标路径，使写出路径不重名且互不为父子（不因大小写折叠而重复）。"
+    "不会自动改名、删列或关闭冲突检查。"
 )
 
 
-def case_collision(items):
-    """Return the case-folded segment where written target paths differ only by case."""
-    tree = {}
-    for item in items:
-        if not isinstance(item, dict) or item.get("write") is False:
-            continue
-        path = item.get("path")
-        if not isinstance(path, (list, tuple)) or not path:
-            continue
-        node = tree
-        for part in path:
-            if not isinstance(part, str) or not part:
-                break
-            key = part.casefold()
-            entry = node.get(key)
-            if entry is None:
-                entry = node[key] = (part, {})
-            elif entry[0] != part:
-                return key
-            node = entry[1]
-    return None
+@dataclass(frozen=True)
+class PathRef:
+    group: Literal["fields", "derived"]
+    index: int
+    path: tuple[str, ...]
+    source: str | None
+    molecule: str | None
+
+    def to_dict(self):
+        return {
+            "group": self.group,
+            "index": self.index,
+            "path": list(self.path),
+            "source": self.source,
+            "molecule": self.molecule,
+        }
 
 
-def _path(path, tree, pg):
+@dataclass(frozen=True)
+class PathConflict:
+    kind: PathKind
+    left: PathRef
+    right: PathRef
+
+    @property
+    def message(self):
+        return format_path_conflict(self)
+
+    def to_dict(self):
+        return {"kind": self.kind, "left": self.left.to_dict(), "right": self.right.to_dict()}
+
+
+class PathConflictError(ValueError):
+    def __init__(self, conflict: PathConflict):
+        self.conflict = conflict
+        super().__init__(format_path_conflict(conflict))
+
+    @property
+    def kind(self):
+        return self.conflict.kind
+
+
+@dataclass
+class _Node:
+    name: str
+    first: PathRef | None
+    children: dict[str, "_Node"] = field(default_factory=dict)
+    leaf: PathRef | None = None
+
+
+def _ref_text(ref):
+    path = json.dumps(list(ref.path), ensure_ascii=False)
+    if ref.group == "fields":
+        return f"字段 {ref.source}（fields[{ref.index}]，目标路径 {path}）"
+    if ref.molecule is not None:
+        return (f"派生规则 {ref.molecule}（derived[{ref.index}]，来源列 {ref.source}，"
+                f"目标路径 {path}）")
+    return f"派生函数规则（derived[{ref.index}]，目标路径 {path}）"
+
+
+def _suggests_raw_smiles(conflict):
+    if conflict.kind not in ("duplicate", "case"):
+        return False
+    for field, derived in ((conflict.left, conflict.right), (conflict.right, conflict.left)):
+        if (field.group == "fields" and derived.group == "derived"
+                and derived.molecule == "SMILES"
+                and field.source is not None and field.source == derived.source):
+            return True
+    return False
+
+
+def format_path_conflict(conflict):
+    suffix = _PATH_CHOICE if _suggests_raw_smiles(conflict) else _PATH_ADJUST
+    return (f"{_PATH_TITLES[conflict.kind]}：{_ref_text(conflict.left)} 与 "
+            f"{_ref_text(conflict.right)} {_PATH_DETAILS[conflict.kind]}{suffix}")
+
+
+def _ref(group, index, item):
+    path = item.get("path")
+    return PathRef(group, index, tuple(path) if isinstance(path, (list, tuple)) else (),
+                   item.get("source"), item.get("molecule"))
+
+
+def _terminal(node):
+    leaves = [node.leaf] if node.leaf is not None else []
+    for child in node.children.values():
+        leaves.append(_terminal(child))
+    return min(leaves, key=lambda ref: (0 if ref.group == "fields" else 1, ref.index))
+
+
+def _path(path, tree, pg, ref):
     _require(isinstance(path, (list, tuple)) and path, "Missing target path")
+    node = tree
     for i, name in enumerate(path):
         _name(name, pg and i == 0)
         key = name.casefold()
         _require(i or key not in {"_id", "run_id"}, "Reserved system column")
-        _require(None not in tree, "Parent path collision")
-        original, tree = tree.setdefault(key, (name, {}))
-        _require(name == original, CASE_COLLISION_SMILES if key == "smiles" else CASE_COLLISION)
-    _require(not tree, "Duplicate or parent path")
-    tree[None] = True
+        if node.leaf is not None:
+            raise PathConflictError(PathConflict("parent_child", node.leaf, ref))
+        entry = node.children.get(key)
+        if entry is None:
+            entry = node.children[key] = _Node(name, ref)
+        elif entry.name != name:
+            raise PathConflictError(PathConflict("case", entry.first, ref))
+        node = entry
+    if node.leaf is not None:
+        raise PathConflictError(PathConflict("duplicate", node.leaf, ref))
+    if node.children:
+        raise PathConflictError(PathConflict("parent_child", ref, _terminal(node)))
+    node.leaf = ref
+
+
+def _diagnosable(item, pg):
+    if not isinstance(item, dict) or not item.get("write", True):
+        return False
+    path = item.get("path")
+    if not isinstance(path, (list, tuple)) or not path:
+        return False
+    for i, name in enumerate(path):
+        try:
+            _name(name, pg and i == 0)
+        except ValueError:
+            return False
+        if not i and name.casefold() in {"_id", "run_id"}:
+            return False
+    return True
+
+
+def diagnose_paths(fields, derived=(), *, pg=False):
+    """Return the first path conflict for form drafts without normalizing or touching storage."""
+    if not isinstance(fields, (list, tuple)) or not isinstance(derived, (list, tuple)):
+        return ()
+    tree = _Node("", None)
+    for group, entries in (("fields", fields), ("derived", derived)):
+        for index, item in enumerate(entries):
+            if not _diagnosable(item, pg):
+                continue
+            try:
+                _path(item["path"], tree, pg, _ref(group, index, item))
+            except PathConflictError as exc:
+                return (exc.conflict,)
+    return ()
 
 
 def _validate_members(item, pg):
@@ -190,7 +313,7 @@ def _projections(draft, pg, calls):
     fields, derived = json.loads(canonical([draft.fields, draft.derived]))
     _require(isinstance(fields, list) and isinstance(derived, list)
              and all(isinstance(i, dict) for i in fields + derived), "Invalid projections")
-    seen, tree = {}, {}
+    seen, tree = {}, _Node("", None)
     facts = draft.inspection.fields
     for item in fields:
         _require(not item.keys() & {"molecule", "function", "inputs"}, "Unexpected derivation")
@@ -217,24 +340,25 @@ def _projections(draft, pg, calls):
                      and item["source"] in facts, "Invalid molecule rule")
     allowed = {"source", "write", "path", "type", "nullable", "description", "description_mode",
                "storage", "members", "list_literal", "truncate_places", "time_policy", "missing", "function", "inputs", "molecule"}
-    for item in fields + derived:
-        _require(item.keys() <= allowed, "Unknown projection rule")
-        if not item.get("write", True):
-            continue
-        _path(item["path"], tree, pg)
-        projection_type(item, pg)
-        if pg and "source" in item and array_parts(item["type"])[1] == "timestamp":
-            native = facts[item["source"]].get("native") or {}
-            source_type = native.get("logical_type") or ""
-            if array_parts(source_type)[1] in ("timestamp with time zone", "timestamptz"):
-                _require(item.get("time_policy") == "utc_naive", "Offset timestamp requires utc_naive")
-        _require(type(item["nullable"]) is bool, "Expected nullable flag")
-        _require(item.get("missing", "error") in ("error", "null", "omit"), "Invalid missing policy")
-        if "members" in item or "list_literal" in item:
-            _validate_members(item, pg)
-        places = item.get("truncate_places")
-        _require(places is None or item["type"] == "float64" and type(places) is int and 0 <= places <= 8,
-                 "Invalid truncate_places")
+    for group, entries in (("fields", fields), ("derived", derived)):
+        for index, item in enumerate(entries):
+            _require(item.keys() <= allowed, "Unknown projection rule")
+            if not item.get("write", True):
+                continue
+            _path(item["path"], tree, pg, _ref(group, index, item))
+            projection_type(item, pg)
+            if pg and "source" in item and array_parts(item["type"])[1] == "timestamp":
+                native = facts[item["source"]].get("native") or {}
+                source_type = native.get("logical_type") or ""
+                if array_parts(source_type)[1] in ("timestamp with time zone", "timestamptz"):
+                    _require(item.get("time_policy") == "utc_naive", "Offset timestamp requires utc_naive")
+            _require(type(item["nullable"]) is bool, "Expected nullable flag")
+            _require(item.get("missing", "error") in ("error", "null", "omit"), "Invalid missing policy")
+            if "members" in item or "list_literal" in item:
+                _validate_members(item, pg)
+            places = item.get("truncate_places")
+            _require(places is None or item["type"] == "float64" and type(places) is int and 0 <= places <= 8,
+                     "Invalid truncate_places")
     return fields, derived
 
 
@@ -293,6 +417,8 @@ def validate_draft(draft, *, python_file=None) -> Validation:
                 or f.get("numeric") or any(f.get("risk_counts", {}).values())]
     try:
         rules = normalize(draft, python_file)
+    except PathConflictError as exc:
+        return Validation((format_path_conflict(exc.conflict),), warnings=tuple(warnings))
     except (ValueError, KeyError, TypeError, OSError) as exc:
         return Validation((str(exc),), warnings=tuple(warnings))
     draft.functions = (rules["functions"] or {}).get("source", "")
