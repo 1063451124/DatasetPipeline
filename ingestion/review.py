@@ -85,6 +85,36 @@ def _name(name, pg):
     _require(not pg or len(name.encode()) <= 63, "PostgreSQL identifier truncation")
 
 
+CASE_COLLISION = "Case collision"
+CASE_COLLISION_SMILES = (
+    "Case collision：目标路径大小写冲突；请把原始 SMILES 列的目标路径改名为 raw_smiles，"
+    "或将原列设为不写出（write=false，跳过原列写入）"
+)
+
+
+def case_collision(items):
+    """Return the case-folded segment where written target paths differ only by case."""
+    tree = {}
+    for item in items:
+        if not isinstance(item, dict) or item.get("write") is False:
+            continue
+        path = item.get("path")
+        if not isinstance(path, (list, tuple)) or not path:
+            continue
+        node = tree
+        for part in path:
+            if not isinstance(part, str) or not part:
+                break
+            key = part.casefold()
+            entry = node.get(key)
+            if entry is None:
+                entry = node[key] = (part, {})
+            elif entry[0] != part:
+                return key
+            node = entry[1]
+    return None
+
+
 def _path(path, tree, pg):
     _require(isinstance(path, (list, tuple)) and path, "Missing target path")
     for i, name in enumerate(path):
@@ -93,7 +123,7 @@ def _path(path, tree, pg):
         _require(i or key not in {"_id", "run_id"}, "Reserved system column")
         _require(None not in tree, "Parent path collision")
         original, tree = tree.setdefault(key, (name, {}))
-        _require(name == original, "Case collision")
+        _require(name == original, CASE_COLLISION_SMILES if key == "smiles" else CASE_COLLISION)
     _require(not tree, "Duplicate or parent path")
     tree[None] = True
 

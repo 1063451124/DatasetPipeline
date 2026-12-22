@@ -48,7 +48,7 @@ def _samples(rules, run_id, namespace, physical_types, limit, positions, *, sele
             raise ValueError("Duplicate positions or preview limit exceeded")
         if selection is not None and not set(wanted).issubset(selection):
             raise ValueError("Invalid repair preview position")
-    transform = Transform(rules, namespace, run_id)
+    transform = Transform(rules, namespace, run_id, trace_key=True)
     results = {}
     columns = projection(rules)
     for part in parts:

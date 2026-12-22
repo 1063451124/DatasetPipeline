@@ -9,8 +9,9 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary, ref
 
 from .models import Connection, SourcePos, Status, Target, sanitize_text
+from .review import case_collision
 from .ui_fields import FieldGrid
-from .ui_rules import RuleControls
+from .ui_rules import CASE_COLLISION_GENERIC, CASE_COLLISION_HINT, RuleControls
 
 _mounted = WeakKeyDictionary()
 _ACTIVE = (Status.RUNNING, Status.RETRY_WAIT)
@@ -22,6 +23,20 @@ def _text(value):
 
 def _pre(value):
     return "<pre>" + escape(str(value)) + "</pre>"
+
+
+def _collision_status(message):
+    return CASE_COLLISION_HINT if "raw_smiles" in message else CASE_COLLISION_GENERIC
+
+
+def _error_status(error):
+    if isinstance(error, ValueError) and str(error).startswith("Case collision"):
+        return _pre(_collision_status(str(error)))
+    return f"操作失败（{escape(type(error).__name__)}），请检查输入与连接"
+
+
+def _cell(value):
+    return "—" if value is None else escape(str(value))
 
 
 class _Panel:
@@ -412,7 +427,20 @@ class _Panel:
         self.review = self.plan = self.approval_id = self.create_id = None
         self.approve.disabled = self.create.disabled = True
         self.status.value = ""
-        self.notice.value = "" if self.conflicts.value else "重复键将跳过，不自动比较其他字段"
+        policy = "" if self.conflicts.value else "重复键将跳过，不自动比较其他字段"
+        self.notice.value = "；".join(x for x in (policy, self._collision_notice()) if x)
+
+    def _collision_notice(self):
+        if not self.draft:
+            return ""
+        try:
+            derived = self.rules.derived(json.loads(self.derived.value))
+        except (ValueError, TypeError):
+            return ""
+        segment = case_collision([*self.draft.fields, *derived])
+        if segment is None:
+            return ""
+        return CASE_COLLISION_HINT if segment == "smiles" else CASE_COLLISION_GENERIC
 
     def _target(self):
         if self.backend.value == "mongodb":
@@ -488,7 +516,7 @@ class _Panel:
             try:
                 if current():
                     if error:
-                        self.status.value = f"操作失败（{escape(type(error).__name__)}），请检查输入与连接"
+                        self.status.value = _error_status(error)
                     else:
                         self.status.value = ""
                         accept(value)
@@ -652,7 +680,12 @@ class _Panel:
             draft = replace(self.draft, target=self._target())
             self.draft = self.service.edit_fields(draft, indices, changes=changes, parent=parent)
         except (ValueError, KeyError, TypeError) as exc:
-            self.status.value = _pre(sanitize_text(str(exc), (self.secret.value,)))
+            message = (
+                _collision_status(str(exc))
+                if isinstance(exc, ValueError) and str(exc).startswith("Case collision")
+                else sanitize_text(str(exc), (self.secret.value,))
+            )
+            self.status.value = _pre(message)
             return
         self._invalidate()
         for i in indices:
@@ -685,8 +718,36 @@ class _Panel:
     def _options(self):
         return dict(limit=self.limit.value, positions=json.loads(self.positions.value or "null"))
 
+    def _render_key_preview(self, preview):
+        body = []
+        for row in preview.rows:
+            key, error = row.key_preview, row.error
+            raw = canonical = document_id = None
+            if key is not None:
+                raw, canonical, document_id = key.raw_smiles, key.canonical_smiles, key.document_id
+            error_text = f"{error.code} {list(error.path)}" if error else ""
+            body.append(
+                "<tr>"
+                f"<td>{escape(str(row.source.pos.partition_id))}"
+                f"#{escape(str(row.source.pos.record_index))}</td>"
+                f"<td>{_cell(raw)}</td>"
+                f"<td>{_cell(canonical)}</td>"
+                f"<td>{_cell(document_id)}</td>"
+                f"<td>{_cell(error_text or None)}</td>"
+                "</tr>"
+            )
+        return (
+            "<h4>规范 SMILES 主键只读预览（不写入业务字段）</h4>"
+            "<table border='1' cellpadding='4' cellspacing='0' style='border-collapse:collapse'>"
+            "<thead><tr><th>位置</th><th>原始 SMILES 值</th>"
+            "<th>实际参与哈希的规范 SMILES</th><th>最终 _id</th><th>错误</th></tr></thead>"
+            "<tbody>" + "".join(body) + "</tbody></table>"
+        )
+
     def _render_preview(self, label, preview):
         self.output.value = label + _pre(_text(preview.physical_types))
+        if any(row.key_preview is not None for row in preview.rows):
+            self.output.value += self._render_key_preview(preview)
         for row in preview.rows:
             error = row.error
             info = [
@@ -714,7 +775,11 @@ class _Panel:
 
         def show(result):
             if result.errors:
-                self.status.value = _pre(sanitize_text("、".join(result.errors), (self.secret.value,)))
+                errors = [
+                    _collision_status(error) if error.startswith("Case collision") else error
+                    for error in result.errors
+                ]
+                self.status.value = _pre(sanitize_text("、".join(errors), (self.secret.value,)))
                 return
             count = sum(f["write"] for f in draft.fields)
             self.status.value = (

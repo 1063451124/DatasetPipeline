@@ -251,10 +251,20 @@ class FieldError(ValueError):
 
 
 @dataclass(frozen=True)
+class KeyPreview:
+    """Read-only values actually used by a primary key calculation; never part of a document."""
+
+    raw_smiles: object
+    canonical_smiles: str | None = None
+    document_id: str | None = None
+
+
+@dataclass(frozen=True)
 class Result:
     source: SourceRow
     document: dict | None
     error: FieldError | None = None
+    key_preview: KeyPreview | None = None
 
 
 @dataclass(frozen=True)
