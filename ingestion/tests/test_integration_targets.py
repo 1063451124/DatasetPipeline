@@ -556,6 +556,128 @@ def test_i05_member_time_policy_dual_format(target):
     assert failures["csv"] == failures["parquet"]
 
 
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+def test_i05_member_time_policy_replay_dual_format(target, fmt):
+    from datetime import datetime, timezone
+
+    pg = target.db.backend == "postgresql"
+    kind, policy, member_type, values, expected, physical = (
+        ("array<timestamp>", "utc_naive", "timestamp",
+         ["2024-11-01T12:00:00Z", "2024-11-02T13:00:00Z"],
+         [datetime(2024, 11, 1, 12), datetime(2024, 11, 2, 13)], "TIMESTAMP[]")
+        if pg else
+        ("array<date>", "utc_midnight", "datetime",
+         ["2024-11-01T12:00:00Z", "2024-11-02T13:00:00Z"],
+         [datetime(2024, 11, 1, 12, tzinfo=timezone.utc),
+          datetime(2024, 11, 2, 13, tzinfo=timezone.utc)], "array<datetime>")
+    )
+    keys = [f"{fmt}-a", f"{fmt}-b"]
+    path = _temporal_file(
+        target.root, f"replay_{fmt}", fmt, [(keys[0], [values[0]]), (keys[1], [values[1]])]
+    )
+    result = run_probe(
+        [str(path)], target.root / f"probe_replay_{fmt}",
+        catalog=target.db.control.value, dataset_name=f"replay_{fmt}",
+    )
+    svc = target.svc
+    draft = svc.build_draft(svc.inspect_probe(result), target.db.target)
+    draft.id_rule = {"mode": "source", "source": "key"}
+    draft.on_invalid = "quarantine"
+    members = [{"path": "$/[]", "type": member_type, "nullable": False}]
+    for item in draft.fields:
+        if item["source"] == "key":
+            item.update(type="string", nullable=True)
+        else:
+            item.update(type=kind, nullable=True, time_policy=policy, members=members)
+    assert svc.validate_draft(draft).valid
+    preview = svc.preview_draft(draft)
+    assert preview.physical_types["v"] == physical
+    assert [row.document["v"] for row in preview.rows] == [[expected[0]], [expected[1]]]
+    target.prepare(draft)
+    plan_id = target.plan.plan_id
+    plan_payload = target.plan.payload
+    assert next(f for f in plan_payload["fields"] if f["source"] == "v")["members"] == members
+    done1 = target.execute()
+    assert stats(done1) == [2, 2, 0, 0] and done1.outstanding == 0
+    before_docs = target.db.documents()
+    assert {d["_id"]: d["v"] for d in before_docs} == {
+        keys[0]: [expected[0]], keys[1]: [expected[1]],
+    }
+    assert all(d["run_id"] == done1.run_id for d in before_docs)
+    second = svc.create_run(plan_id, request_id=uuid4().hex)
+    target.r, target.rid = second, second.run_id
+    target.path = target.root / "runs" / second.run_id
+    done2 = target.execute()
+    assert done2.plan_id == plan_id == done1.plan_id
+    assert stats(done2) == [2, 0, 2, 0] and done2.outstanding == 0
+    assert not target.outcomes("rejected")
+    assert [o["reason_code"] for o in target.outcomes("skipped")] == [
+        "DUPLICATE_EQUAL", "DUPLICATE_EQUAL",
+    ]
+    assert target.db.documents() == before_docs
+    assert svc.get_plan(plan_id).payload == plan_payload
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+def test_m05_member_date_restated_replay_dual_format(target, fmt):
+    from datetime import datetime, timezone
+
+    keys = [f"{fmt}-a", f"{fmt}-b"]
+    path = _temporal_file(
+        target.root, f"restated_{fmt}", fmt,
+        [(keys[0], ["2024-11-01"]), (keys[1], ["2024-11-02"])],
+    )
+    result = run_probe(
+        [str(path)], target.root / f"probe_restated_{fmt}",
+        catalog=target.db.control.value, dataset_name=f"restated_{fmt}",
+    )
+    svc = target.svc
+    draft = svc.build_draft(svc.inspect_probe(result), target.db.target)
+    draft.id_rule = {"mode": "source", "source": "key"}
+    draft.on_invalid = "quarantine"
+    for field in draft.fields:
+        if field["source"] == "key":
+            field.update(type="string", nullable=True)
+    item = next(f for f in draft.fields if f["source"] == "v")
+    expected = [
+        [datetime(2024, 11, 1, tzinfo=timezone.utc)],
+        [datetime(2024, 11, 2, tzinfo=timezone.utc)],
+    ]
+    item.update(
+        type="array<date>", nullable=True, time_policy="utc_midnight",
+        members=[{"path": "$/[]", "nullable": False}],
+    )
+    assert svc.validate_draft(draft).valid
+    assert [row.document["v"] for row in svc.preview_draft(draft).rows] == expected
+    restated = [{"path": "$/[]", "type": "date", "nullable": False}]
+    item["members"] = restated
+    assert svc.validate_draft(draft).valid
+    preview = svc.preview_draft(draft)
+    assert preview.physical_types["v"] == "array<datetime>"
+    assert [row.document["v"] for row in preview.rows] == expected
+    target.prepare(draft)
+    plan_id = target.plan.plan_id
+    plan_payload = target.plan.payload
+    assert next(f for f in plan_payload["fields"] if f["source"] == "v")["members"] == restated
+    done1 = target.execute()
+    assert stats(done1) == [2, 2, 0, 0] and done1.outstanding == 0
+    before_docs = target.db.documents()
+    assert {d["_id"]: d["v"] for d in before_docs} == {keys[0]: expected[0], keys[1]: expected[1]}
+    assert all(d["run_id"] == done1.run_id for d in before_docs)
+    second = svc.create_run(plan_id, request_id=uuid4().hex)
+    target.r, target.rid = second, second.run_id
+    target.path = target.root / "runs" / second.run_id
+    done2 = target.execute()
+    assert done2.plan_id == plan_id == done1.plan_id
+    assert stats(done2) == [2, 0, 2, 0] and done2.outstanding == 0
+    assert not target.outcomes("rejected")
+    assert [o["reason_code"] for o in target.outcomes("skipped")] == [
+        "DUPLICATE_EQUAL", "DUPLICATE_EQUAL",
+    ]
+    assert target.db.documents() == before_docs
+    assert svc.get_plan(plan_id).payload == plan_payload
+
+
 def test_m01_bson_dates(target):
     from bson import Int64
     from datetime import datetime, timezone

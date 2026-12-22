@@ -118,9 +118,32 @@ def _missing_policy(branch, rule):
     return branch.get(RULE, {}).get("missing", rule.get("missing", "error"))
 
 
-def _effective_time_policy(local, rule):
-    """A member's explicit time_policy wins; otherwise the parent rule's policy applies."""
-    return local["time_policy"] if "time_policy" in local else rule.get("time_policy")
+def effective_type_policy(local, inherited_type, inherited_policy):
+    """Resolve one node's effective type and time_policy from its parent context.
+
+    An explicit type replaces the inherited type. An explicit time_policy key,
+    including an explicit None, always wins; otherwise the inherited policy is
+    used only while the effective type equals the inherited type.
+    """
+    kind = local["type"] if "type" in local else inherited_type
+    if "time_policy" in local:
+        policy = local["time_policy"]
+    elif kind == inherited_type:
+        policy = inherited_policy
+    else:
+        policy = None
+    return kind, policy
+
+
+def child_type_policy(kind, policy):
+    """Return the (inherited_type, inherited_policy) for a node's child slots."""
+    if kind == "array":
+        return "json", policy
+    if kind is not None and kind.startswith("array<"):
+        return kind[6:-1], policy
+    if kind in ("object", "map", "json"):
+        return "json", policy
+    return None, None
 
 
 def convert_nested(value, rule, pg, scalar, members, *, element=None):
@@ -138,9 +161,9 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
         except (ValueError, InvalidOperation, OverflowError):
             pass
 
-    def visit(v, path, kind, node, nullable=True):
-        local = node.get(RULE, {})
-        kind = local.get("type", kind)
+    def visit(v, path, inherited_type, inherited_policy, node, nullable=True, *, local=None):
+        local = node.get(RULE, {}) if local is None else local
+        kind, time_policy = effective_type_policy(local, inherited_type, inherited_policy)
         if v is None:
             if not local.get("nullable", nullable):
                 raise FieldError("NULL", path)
@@ -158,7 +181,6 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
         if kind == "array" or kind.startswith("array<"):
             if not isinstance(v, list):
                 raise FieldError("EXPECTED_ARRAY", path)
-            inner = kind[6:-1] if kind != "array" else "json"
         elif kind in ("object", "map"):
             if not isinstance(v, dict):
                 raise FieldError("EXPECTED_OBJECT", path)
@@ -169,13 +191,12 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
                 and (len(path) != len(root) + 1 or not rule["type"].startswith("array<" + kind + ">"))
             ):
                 raise FieldError("TIME_REPRESENTATION_REQUIRED", path)
-            leaf = dict(local, type=kind, time_policy=_effective_time_policy(local, rule))
+            leaf = dict(local, type=kind, time_policy=time_policy)
             result = scalar(v, leaf, path)
             if not pg and not text and kind not in TIME_TYPES:
                 return _untyped(result, path, pg, text)
             return result
-        else:
-            inner = "json"
+        inner, child_policy = child_type_policy(kind, time_policy)
         if isinstance(v, list):
             if any(isinstance(key, str) for key in node):
                 raise FieldError("EXPECTED_OBJECT", path)
@@ -184,7 +205,7 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
                 encode = text and path == root and child is not None
                 if encode and not isinstance(child, (list, dict)):
                     raise FieldError("ITEM_NOT_CONTAINER", (*path, i))
-                item = visit(child, (*path, i), inner, node.get(None, {}))
+                item = visit(child, (*path, i), inner, child_policy, node.get(None, {}))
                 if encode:
                     if not isinstance(item, (list, dict)):
                         raise FieldError("ITEM_NOT_CONTAINER", (*path, i))
@@ -202,21 +223,21 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
                 if not isinstance(k, str) or "\0" in k:
                     raise FieldError("INVALID_KEY", path)
                 _untyped(k, (*path, k), pg, text)
-                result[k] = visit(child, (*path, k), "json", node.get(k, {}))
+                result[k] = visit(child, (*path, k), inner, child_policy, node.get(k, {}))
             for key, branch in node.items():
                 if key == RULE or key in v:
                     continue
-                policy = _missing_policy(branch, rule)
-                if policy == "error":
+                missing = _missing_policy(branch, rule)
+                if missing == "error":
                     raise FieldError("MISSING", (*path, key))
-                if policy == "null":
-                    result[key] = visit(None, (*path, key), "json", branch)
+                if missing == "null":
+                    result[key] = visit(None, (*path, key), inner, child_policy, branch)
             return result
         if node.keys() - {RULE}:
             raise FieldError("EXPECTED_CONTAINER", path)
         return _untyped(v, path, pg, text)
 
-    return visit(value, root, rule["type"], members, rule["nullable"])
+    return visit(value, root, None, None, members, rule["nullable"], local=rule)
 
 
 def _fast_untyped(value, pg):
@@ -277,15 +298,15 @@ def compile_nested(rule, pg, primitive):
     def slow(value):
         raise Fallback
 
-    def compile_node(kind, node, depth, nullable):
-        local = node.get(RULE, {})
-        kind = local.get("type", kind)
+    def compile_node(node, inherited_type, inherited_policy, depth, nullable, *, local=None):
+        local = node.get(RULE, {}) if local is None else local
+        kind, time_policy = effective_type_policy(local, inherited_type, inherited_policy)
         nullable = local.get("nullable", nullable)
         if kind == "array" or kind.startswith("array<"):
             if any(isinstance(key, str) for key in node):
                 return slow
-            inner = kind[6:-1] if kind != "array" else "json"
-            child = compile_node(inner, node.get(None, {}), depth + 1, True)
+            inner, child_policy = child_type_policy(kind, time_policy)
+            child = compile_node(node.get(None, {}), inner, child_policy, depth + 1, True)
 
             def array(value):
                 if value is None:
@@ -300,8 +321,9 @@ def compile_nested(rule, pg, primitive):
         if kind in ("object", "map"):
             if None in node:
                 return slow
+            child_kind, child_policy = child_type_policy(kind, time_policy)
             children = {
-                key: compile_node("json", branch, depth + 1, True)
+                key: compile_node(branch, child_kind, child_policy, depth + 1, True)
                 for key, branch in node.items() if key is not RULE
             }
             required = []
@@ -309,10 +331,10 @@ def compile_nested(rule, pg, primitive):
             for key, branch in node.items():
                 if key is RULE:
                     continue
-                policy = _missing_policy(branch, rule)
-                if policy == "error":
+                missing = _missing_policy(branch, rule)
+                if missing == "error":
                     required.append(key)
-                elif policy == "null":
+                elif missing == "null":
                     filled.append((key, children[key]))
 
             def object_node(value):
@@ -349,14 +371,15 @@ def compile_nested(rule, pg, primitive):
                 return json_generic
             if None in node:
                 return slow
-            children = {key: compile_node("json", node[key], depth + 1, True) for key in keys}
+            child_kind, child_policy = child_type_policy(kind, time_policy)
+            children = {key: compile_node(node[key], child_kind, child_policy, depth + 1, True) for key in keys}
             required = []
             filled = []
             for key in keys:
-                policy = _missing_policy(node[key], rule)
-                if policy == "error":
+                missing = _missing_policy(node[key], rule)
+                if missing == "error":
                     required.append(key)
-                elif policy == "null":
+                elif missing == "null":
                     filled.append((key, children[key]))
 
             def json_object(value):
@@ -383,7 +406,6 @@ def compile_nested(rule, pg, primitive):
         if kind in TIME_TYPES:
             if pg and (depth != 1 or not root_type.startswith("array<" + kind + ">")):
                 return slow
-            policy = _effective_time_policy(local, rule)
 
             def time_leaf(value):
                 if value is None:
@@ -391,7 +413,7 @@ def compile_nested(rule, pg, primitive):
                         raise Fallback
                     return None
                 try:
-                    return convert_time(value, kind, pg, policy)
+                    return convert_time(value, kind, pg, time_policy)
                 except (ValueError, InvalidOperation, OverflowError):
                     raise Fallback from None
 
@@ -425,4 +447,4 @@ def compile_nested(rule, pg, primitive):
 
         return leaf
 
-    return compile_node(root_type, members, 0, rule["nullable"])
+    return compile_node(members, None, None, 0, rule["nullable"], local=rule)
