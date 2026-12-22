@@ -477,6 +477,85 @@ def test_i05_nested(target, storage):
     assert target.db.documents() == [dict(_id="001", run_id=target.rid, plan_id="001", v=expected)]
 
 
+def _temporal_file(root, name, fmt, rows):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = root / f"{name}.{fmt}"
+    if fmt == "csv":
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["key", "v"])
+            writer.writerows((key, json.dumps(value)) for key, value in rows)
+    else:
+        pq.write_table(
+            pa.table({
+                "key": [key for key, _ in rows],
+                "v": pa.array([value for _, value in rows], type=pa.list_(pa.string())),
+            }),
+            path,
+        )
+    return path
+
+
+def test_i05_member_time_policy_dual_format(target):
+    from datetime import datetime, timezone
+
+    pg = target.db.backend == "postgresql"
+    kind, policy, valid, invalid, expected, code = (
+        ("array<timestamp>", "utc_naive", "2024-11-01T12:00:00+03:00", "not-a-timestamp",
+         datetime(2024, 11, 1, 9), "INVALID_TIMESTAMP")
+        if pg else
+        ("array<date>", "utc_midnight", "2024-11-01", "2024-13-01",
+         datetime(2024, 11, 1, tzinfo=timezone.utc), "INVALID_DATE")
+    )
+    values, failures, previews = {}, {}, {}
+    for fmt in ("csv", "parquet"):
+        key_ok, key_bad = f"{fmt}-ok", f"{fmt}-bad"
+        path = _temporal_file(
+            target.root, f"temporal_{fmt}", fmt, [(key_ok, [valid]), (key_bad, [invalid])]
+        )
+        result = run_probe(
+            [str(path)], target.root / f"probe_temporal_{fmt}",
+            catalog=target.db.control.value, dataset_name=f"temporal_{fmt}",
+        )
+        svc = target.svc
+        draft = svc.build_draft(svc.inspect_probe(result), target.db.target)
+        draft.id_rule = {"mode": "source", "source": "key"}
+        draft.on_invalid = "quarantine"
+        for item in draft.fields:
+            if item["source"] == "key":
+                item.update(type="string", nullable=True)
+            else:
+                item.update(
+                    type=kind,
+                    nullable=True,
+                    time_policy=policy,
+                    members=[{"path": "$/[]", "nullable": False}],
+                )
+        assert svc.validate_draft(draft).valid
+        preview = svc.preview_draft(draft)
+        assert preview.rows[0].document["v"] == [expected]
+        assert (preview.rows[1].error.code, preview.rows[1].error.path) == (code, ("v", 0))
+        target.prepare(draft)
+        approved = svc.preview(target.rid)
+        assert approved.rows[0].document["v"] == [expected]
+        assert (approved.rows[1].error.code, approved.rows[1].error.path) == (code, ("v", 0))
+        previews[fmt] = (preview.rows[0].document["v"], preview.rows[1].error.code, preview.rows[1].error.path)
+        done = target.execute()
+        assert stats(done) == [2, 1, 0, 1]
+        documents = {d["_id"]: d["v"] for d in target.db.documents()}
+        assert key_bad not in documents and key_ok in documents
+        values[fmt] = documents[key_ok]
+        rejected = target.outcomes("rejected")
+        assert len(rejected) == 1
+        failures[fmt] = (rejected[0]["reason_code"], json.loads(rejected[0]["path_json"]))
+        assert failures[fmt] == (code, ["v", 0])
+    assert values["csv"] == values["parquet"] == [expected]
+    assert previews["csv"] == previews["parquet"]
+    assert failures["csv"] == failures["parquet"]
+
+
 def test_m01_bson_dates(target):
     from bson import Int64
     from datetime import datetime, timezone

@@ -118,6 +118,11 @@ def _missing_policy(branch, rule):
     return branch.get(RULE, {}).get("missing", rule.get("missing", "error"))
 
 
+def _effective_time_policy(local, rule):
+    """A member's explicit time_policy wins; otherwise the parent rule's policy applies."""
+    return local["time_policy"] if "time_policy" in local else rule.get("time_policy")
+
+
 def convert_nested(value, rule, pg, scalar, members, *, element=None):
     root = tuple(rule["path"])
     text = rule.get("storage") == "item_json_text"
@@ -164,9 +169,7 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
                 and (len(path) != len(root) + 1 or not rule["type"].startswith("array<" + kind + ">"))
             ):
                 raise FieldError("TIME_REPRESENTATION_REQUIRED", path)
-            leaf = dict(local, type=kind)
-            if not local and "time_policy" in rule:
-                leaf["time_policy"] = rule["time_policy"]
+            leaf = dict(local, type=kind, time_policy=_effective_time_policy(local, rule))
             result = scalar(v, leaf, path)
             if not pg and not text and kind not in TIME_TYPES:
                 return _untyped(result, path, pg, text)
@@ -380,7 +383,7 @@ def compile_nested(rule, pg, primitive):
         if kind in TIME_TYPES:
             if pg and (depth != 1 or not root_type.startswith("array<" + kind + ">")):
                 return slow
-            policy = local.get("time_policy", rule.get("time_policy"))
+            policy = _effective_time_policy(local, rule)
 
             def time_leaf(value):
                 if value is None:
