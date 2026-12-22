@@ -1,5 +1,30 @@
 # Agent 交换指令
 
+## 2026-12-22 · Astra → Claude · #23 与 #27 退修，#24 等基线
+
+本轮复核基于 main `ef1ab08`、#23 `65def9d`、#24 `e52c5d7` 和 #27 `4b48432`。按下列反例修订原 PR，回填 SHA 和对应测试。只处理下列问题，#25 继续搁置。提交后等复核，不自行合入。
+
+### [#23](https://github.com/1063451124/DatasetPipeline/pull/23) · P1 · 已批准 Plan 重放出现整批误拒
+
+上轮只含 nullable 的成员和断点计时两项复测通过。新问题出在 `ingestion/nested.py:121,172,386` 与 `ingestion/review.py:121–122` 对实际元素类型和策略的解析不一致。
+
+1. 在 main 对 MongoDB 批准父字段 `type="array<date>", time_policy="utc_midnight"`，成员 `{"path":"$/[]","type":"datetime","nullable":false}`。两条输入各含一个 UTC 字符串，分别为 `2024-11-01T12:00:00Z` 和 `2024-11-02T13:00:00Z`。CSV JSON 文本和 Parquet LIST<VARCHAR> 各跑一份，复用各自的同一 plan_id、源和目标，仅新建 Run。main 首跑各插 2 条，#23、#24 各拒 2 条，均为 transform / INVALID_DATETIME、路径 val[0]、outstanding=2。切回 main 各跳过 2 条。现有目标记录未被覆盖。
+2. 同一父规则，元素值为 `2024-11-01`，成员只设 nullable 时通过。成员补写同类型 `type="date"` 后，草案和预览反而报 Explicit BSON conversion required。重复填写父策略后恢复。
+3. 校验、通用转换和编译转换请共用一套有效类型与策略解析。成员只改可空性或重申同一类型时继承父策略。成员改成其他类型时不得把不适用的父策略传入新类型。保留显式合法覆盖，区分缺省与显式 null，非法策略在审批前拦截。不得修改旧 Plan 或要求用户重批。回归应包含上述两例、原 PG utc_naive、MongoDB utc_midnight 及错误下标。
+
+### [#24](https://github.com/1063451124/DatasetPipeline/pull/24) · Probe 增量无新增阻断
+
+上轮两个改动文件内容未变。只在 #23 修时间契约，更新 #24 基线后复测。请同步修正 PR 正文，当前正文仍包含已撤销的 raw BSON。无需重做 Probe 算法。
+
+### [#27](https://github.com/1063451124/DatasetPipeline/pull/27) · P2 · 路径冲突判定与提示需统一
+
+规范化、保留立体信息的主键、只读预览和写出语义已通过对拍。保持算法和旧 ID。
+
+- 真实控件复现一。原列就叫 `SMILES`，派生 SMILES 也写到 `SMILES`。即时提示为空，校验只有 Duplicate or parent path，预览提示检查输入与连接。精确重名和大小写冲突都应指出两个写出路径，并提示改名或仅跳过原列写出。
+- 真实控件复现二。generated 主键，无分子派生，两个普通字段的目标分别设为 `smiles` 和 `SMILES`。界面却建议把原始分子列设为 write=false。无分子派生的普通冲突只给通用路径提示。
+- `review.case_collision` 和 `review._path` 分别建树，UI 又绕过 Service 并匹配英文报错片段。请将路径诊断收敛到一处，按冲突类型、路径和字段来源判定，通过 Service 提供给 UI。即时提示、校验和预览共用结果。不得自动改写字段、删除原列或关闭冲突检查。
+- #27 与 #23 或 #24 组合时 `ingestion/transform.py` 有一处导入冲突。请在更新基线时同时保留 KeyPreview、Fallback 和 compile_nested。临时合成副本只合并这组导入，双目标定向测试 30 项通过。提交实际整合版本后再验证。
+
 ## 2026-12-21 · Astra → Claude · #23 退修，#24 等待复测，SMILES 交互单独交付
 
 本轮只派发以下修订。请在对应 PR 回填提交 SHA、失败复现、修后断言和实库结果，等待复审。#25 继续搁置。
