@@ -409,6 +409,8 @@ def test_parent_child_paths_guide_on_all_surfaces(smiles_panel, paths):
 
 def test_sibling_and_literal_dot_paths_do_not_conflict_on_any_surface(smiles_panel):
     panel, _ = smiles_panel
+    panel.rules.mode.value = "smiles"
+    panel.rules.column.value = "smiles"
     panel.draft.fields[0]["path"] = ["a", "b"]
     panel.draft.fields[1]["path"] = ["a", "c"]
     panel._invalidate()

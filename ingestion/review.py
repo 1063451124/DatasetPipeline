@@ -4,7 +4,7 @@ import os
 import re
 import tempfile
 from collections import defaultdict
-from dataclasses import asdict, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
