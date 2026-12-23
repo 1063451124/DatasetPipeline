@@ -37,21 +37,30 @@ def packages(reader, control, writer, transform, policies):
         batch = []
         size = 0
         totals = control.stats["stage_ns"]
+        transform_ns = prepare_ns = 0
         for row in source:
             started = perf_counter_ns()
             result = transform(row)
             converted = perf_counter_ns()
-            totals["transform"] = totals.get("transform", 0) + converted - started
+            row_transform = converted - started
+            transform_ns += row_transform
             if result.error and policies["on_invalid"] == "stop":
                 if batch:
+                    totals["transform"] = totals.get("transform", 0) + transform_ns
+                    totals["prepare"] = totals.get("prepare", 0) + prepare_ns
                     yield start, _position(reader.binding, row.pos.record_index), batch, False
                 raise SourceError("INVALID_ROW")
             result, length = writer.prepare(result)
-            totals["prepare"] = totals.get("prepare", 0) + perf_counter_ns() - converted
+            row_prepare = perf_counter_ns() - converted
+            prepare_ns += row_prepare
             if batch and size + length > writer.max_bytes:
                 if pending:
                     raise SourceError("PENDING_SIZE")
                 end = _position(reader.binding, row.pos.record_index)
+                totals["transform"] = totals.get("transform", 0) + transform_ns - row_transform
+                totals["prepare"] = totals.get("prepare", 0) + prepare_ns - row_prepare
+                transform_ns = row_transform
+                prepare_ns = row_prepare
                 yield start, end, batch, False
                 if not control.state.remaining():
                     return
@@ -60,6 +69,8 @@ def packages(reader, control, writer, transform, policies):
                 size = 0
             batch.append(result)
             size += length
+        totals["transform"] = totals.get("transform", 0) + transform_ns
+        totals["prepare"] = totals.get("prepare", 0) + prepare_ns
         if batch:
             yield start, reader.cursor, batch, reader.eof
         pending = None

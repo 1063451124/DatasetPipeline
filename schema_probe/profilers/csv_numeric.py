@@ -1,4 +1,6 @@
 """Exact numeric statistics for CSV tokens."""
+from time import perf_counter
+
 from schema_probe.source import _literal
 
 INTEGER_PATTERN = r"^[+-]?[0-9]+$"
@@ -92,6 +94,7 @@ def measure_numeric(
     *,
     evidence_max_chars: int,
     declarations: dict[str, dict],
+    detail: dict[str, float] | None = None,
 ) -> dict:
     if not columns:
         return {}
@@ -120,11 +123,18 @@ def measure_numeric(
         exact_extrema = ", " + ", ".join(
             f"arg_{selector}(struct_pack(raw := raw, is_integer := is_integer), {sort_key}) AS source_native_{selector}" for selector in ("min", "max")
         )
+    started = perf_counter()
     cursor = connection.execute(NUMERIC_QUERY.format(
         cols=cols, relation=relation, numeric_regex=numeric_regex,
         is_integer=is_integer, exact_extrema=exact_extrema,
     ))
-    return _numeric_results(cursor, evidence_max_chars, declarations)
+    if detail is not None:
+        detail["numeric_query"] = detail.get("numeric_query", 0.0) + perf_counter() - started
+    started = perf_counter()
+    results = _numeric_results(cursor, evidence_max_chars, declarations)
+    if detail is not None:
+        detail["numeric_result"] = detail.get("numeric_result", 0.0) + perf_counter() - started
+    return results
 
 
 def _numeric_results(cursor, evidence_max_chars, declarations):

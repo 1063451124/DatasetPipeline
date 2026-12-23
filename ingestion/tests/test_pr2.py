@@ -78,10 +78,10 @@ def test_f02_materialize_once(tmp_path, monkeypatch, packages):
     real = readers._materialize
     counts = []
 
-    def measure(block, names):
+    def measure(block, names, *args):
         counts.append(block.num_rows)
         assert block.schema.names == ["i"]
-        yield from real(block, names)
+        yield from real(block, names, *args)
 
     monkeypatch.setattr(readers, "_materialize", measure)
     with SourceReader.open(b, projection=["i"], batch_size=3000) as r:
@@ -690,6 +690,381 @@ def test_f08_nested_temporal_policy():
     assert nested([[d]], "array<array<timestamp>>", time_policy="utc_naive").error.path == ("items", 0, 0)
 
 
+@pytest.mark.parametrize(
+    "pg,kind,policy,value,expected,invalid,code",
+    [
+        (True, "array<timestamp>", "utc_naive", "2024-11-01T12:00:00+03:00",
+         datetime(2024, 11, 1, 9), "not-a-timestamp", "INVALID_TIMESTAMP"),
+        (False, "array<date>", "utc_midnight", "2024-11-01",
+         datetime(2024, 11, 1, tzinfo=timezone.utc), "2024-13-01", "INVALID_DATE"),
+    ],
+    ids=["postgresql-timestamp", "mongodb-date"],
+)
+def test_f08_member_inherits_parent_time_policy(pg, kind, policy, value, expected, invalid, code):
+    members = [{"path": "$/[]", "nullable": False}]
+    convert = transform([field(kind, time_policy=policy, members=members)], pg=pg)
+    for raw in (json.dumps([value]), [value]):
+        result = convert(row(raw))
+        assert not result.error
+        assert result.document["items"] == [expected]
+    for raw in (json.dumps([invalid]), [invalid]):
+        result = convert(row(raw))
+        assert (result.error.code, result.error.path) == (code, ("items", 0))
+    for raw in (json.dumps([value, None]), [value, None]):
+        result = convert(row(raw))
+        assert (result.error.code, result.error.path) == ("NULL", ("items", 1))
+
+
+def test_f08_member_time_policy_override():
+    pg_rule = field(
+        "array<timestamp>",
+        members=[{"path": "$/[]", "type": "timestamp", "time_policy": "utc_naive"}],
+    )
+    for raw in (json.dumps(["2024-11-01T12:00:00+03:00"]), ["2024-11-01T12:00:00+03:00"]):
+        result = transform([pg_rule])(row(raw))
+        assert not result.error
+        assert result.document["items"] == [datetime(2024, 11, 1, 9)]
+    for raw in (json.dumps(["bad"]), ["bad"]):
+        result = transform([pg_rule])(row(raw))
+        assert (result.error.code, result.error.path) == ("INVALID_TIMESTAMP", ("items", 0))
+    pg_null = field(
+        "array<timestamp>",
+        time_policy="utc_naive",
+        members=[{"path": "$/[]", "type": "timestamp", "time_policy": None}],
+    )
+    for raw in (json.dumps(["2024-11-01T12:00:00+03:00"]), ["2024-11-01T12:00:00+03:00"]):
+        result = transform([pg_null])(row(raw))
+        assert (result.error.code, result.error.path) == ("INVALID_TIMESTAMP", ("items", 0))
+    mongo_rule = field(
+        "array<datetime>",
+        members=[{"path": "$/[]", "type": "date", "time_policy": "utc_midnight"}],
+    )
+    for raw in (json.dumps(["2024-11-01"]), ["2024-11-01"]):
+        result = transform([mongo_rule], pg=False)(row(raw))
+        assert not result.error
+        assert result.document["items"] == [datetime(2024, 11, 1, tzinfo=timezone.utc)]
+    for raw in (json.dumps(["2024-13-01"]), ["2024-13-01"]):
+        result = transform([mongo_rule], pg=False)(row(raw))
+        assert (result.error.code, result.error.path) == ("INVALID_DATE", ("items", 0))
+
+
+def test_f08_member_time_policy_validation(preview_case):
+    service, report = preview_case
+    draft = service.build_draft(service.inspect_probe(report), Target.postgres("db", "public", "t"))
+    draft.id_rule = {"mode": "generated"}
+    item = draft.fields[2]
+    item.update(
+        type="array<timestamp>",
+        time_policy="utc_naive",
+        members=[{"path": "$/[]", "type": "timestamp", "time_policy": "utc_naive"}],
+    )
+    assert service.validate_draft(draft).valid
+    item["members"] = [{"path": "$/[]", "type": "timestamp", "time_policy": "utc_midnight"}]
+    assert service.validate_draft(draft).errors == ("Invalid time_policy for target and field type",)
+    with pytest.raises(ValueError, match="Invalid time_policy"):
+        service.preview_draft(draft)
+    draft = service.build_draft(service.inspect_probe(report), Target.mongo("db", "records"))
+    draft.id_rule = {"mode": "generated"}
+    draft.fields[2].update(
+        type="array<date>",
+        time_policy="utc_midnight",
+        members=[{"path": "$/[]", "type": "date", "time_policy": "utc_midnight"}],
+    )
+    assert service.validate_draft(draft).valid
+
+
+def test_f08_effective_type_policy_resolution():
+    from ingestion.nested import child_type_policy, effective_type_policy
+
+    assert effective_type_policy({}, "date", "utc_midnight") == ("date", "utc_midnight")
+    assert effective_type_policy({"type": "date"}, "date", "utc_midnight") == ("date", "utc_midnight")
+    assert effective_type_policy({"type": "datetime"}, "date", "utc_midnight") == ("datetime", None)
+    assert effective_type_policy({"type": "date", "time_policy": None}, "date", "utc_midnight") == ("date", None)
+    assert effective_type_policy(
+        {"type": "timestamp", "time_policy": "utc_naive"}, "timestamp", "utc_naive"
+    ) == ("timestamp", "utc_naive")
+    assert effective_type_policy({"type": "timestamp"}, "timestamp", "utc_naive") == ("timestamp", "utc_naive")
+    assert child_type_policy("array<date>", "utc_midnight") == ("date", "utc_midnight")
+    assert child_type_policy("array", None) == ("json", None)
+    assert child_type_policy("object", None) == ("json", None)
+    assert child_type_policy("map", None) == ("json", None)
+    assert child_type_policy("json", None) == ("json", None)
+    assert child_type_policy("date", "utc_midnight") == (None, None)
+
+
+@pytest.mark.parametrize(
+    "pg,kind,policy,members,values,expected,invalid,code",
+    [
+        (
+            False, "array<date>", "utc_midnight",
+            [{"path": "$/[]", "type": "datetime", "nullable": False}],
+            ["2024-11-01T12:00:00Z", "2024-11-02T13:00:00Z"],
+            [datetime(2024, 11, 1, 12, tzinfo=timezone.utc), datetime(2024, 11, 2, 13, tzinfo=timezone.utc)],
+            ["2024-11-01T12:00:00Z", "bad"], "INVALID_DATETIME",
+        ),
+        (
+            False, "array<date>", "utc_midnight",
+            [{"path": "$/[]", "type": "date", "nullable": False}],
+            ["2024-11-01", "2024-11-02"],
+            [datetime(2024, 11, 1, tzinfo=timezone.utc), datetime(2024, 11, 2, tzinfo=timezone.utc)],
+            ["2024-11-01", "2024-13-01"], "INVALID_DATE",
+        ),
+        (
+            True, "array<timestamp>", "utc_naive",
+            [{"path": "$/[]", "type": "timestamp", "nullable": False}],
+            ["2024-11-01T12:00:00Z", "2024-11-02T13:00:00+03:00"],
+            [datetime(2024, 11, 1, 12), datetime(2024, 11, 2, 10)],
+            ["2024-11-01T12:00:00Z", "not-a-timestamp"], "INVALID_TIMESTAMP",
+        ),
+    ],
+    ids=["mongodb-type-change", "mongodb-same-type", "postgresql-utc-naive"],
+)
+def test_f08_member_declared_type_resolution(pg, kind, policy, members, values, expected, invalid, code):
+    convert = transform([field(kind, time_policy=policy, members=members)], pg=pg)
+    for raw in (json.dumps(values), values):
+        result = convert(row(raw))
+        assert not result.error
+        assert result.document["items"] == expected
+    for raw in (json.dumps(invalid), invalid):
+        result = convert(row(raw))
+        assert (result.error.code, result.error.path) == (code, ("items", 1))
+    for raw in (json.dumps([values[0], None]), [values[0], None]):
+        result = convert(row(raw))
+        assert (result.error.code, result.error.path) == ("NULL", ("items", 1))
+
+
+def test_f08_member_policy_override_null_and_nesting():
+    pg_inherit = field(
+        "array<timestamp>", time_policy="utc_naive", members=[{"path": "$/[]", "type": "timestamp"}]
+    )
+    pg_null = field(
+        "array<timestamp>",
+        time_policy="utc_naive",
+        members=[{"path": "$/[]", "type": "timestamp", "time_policy": None}],
+    )
+    for raw in (json.dumps(["2024-11-01T12:00:00+03:00"]), ["2024-11-01T12:00:00+03:00"]):
+        result = transform([pg_inherit])(row(raw))
+        assert not result.error and result.document["items"] == [datetime(2024, 11, 1, 9)]
+        result = transform([pg_null])(row(raw))
+        assert (result.error.code, result.error.path) == ("INVALID_TIMESTAMP", ("items", 0))
+    mongo_inherit = field(
+        "array<date>", time_policy="utc_midnight", members=[{"path": "$/[]", "type": "date"}]
+    )
+    mongo_null = field(
+        "array<date>",
+        time_policy="utc_midnight",
+        members=[{"path": "$/[]", "type": "date", "time_policy": None}],
+    )
+    for raw in (json.dumps(["2024-11-01"]), ["2024-11-01"]):
+        result = transform([mongo_inherit], pg=False)(row(raw))
+        assert not result.error
+        assert result.document["items"] == [datetime(2024, 11, 1, tzinfo=timezone.utc)]
+        result = transform([mongo_null], pg=False)(row(raw))
+        assert (result.error.code, result.error.path) == ("INVALID_DATE", ("items", 0))
+    intermediate = field(
+        "array<json>",
+        members=[
+            {"path": "$/[]", "type": "array<date>", "time_policy": "utc_midnight"},
+            {"path": "$/[]/[]", "nullable": False},
+        ],
+    )
+    for raw in (json.dumps([["2024-11-01"]]), [["2024-11-01"]]):
+        result = transform([intermediate], pg=False)(row(raw))
+        assert not result.error
+        assert result.document["items"] == [[datetime(2024, 11, 1, tzinfo=timezone.utc)]]
+    multi = field(
+        "array<array<date>>",
+        time_policy="utc_midnight",
+        members=[{"path": "$/[]/[]", "type": "date", "nullable": False}],
+    )
+    for raw in (json.dumps([["2024-11-01"]]), [["2024-11-01"]]):
+        result = transform([multi], pg=False)(row(raw))
+        assert not result.error
+        assert result.document["items"] == [[datetime(2024, 11, 1, tzinfo=timezone.utc)]]
+    changed = field(
+        "array<array<date>>",
+        time_policy="utc_midnight",
+        members=[
+            {"path": "$/[]", "type": "array<datetime>", "nullable": False},
+            {"path": "$/[]/[]", "nullable": False},
+        ],
+    )
+    for raw in (json.dumps([["2024-11-01T12:00:00Z"]]), [["2024-11-01T12:00:00Z"]]):
+        result = transform([changed], pg=False)(row(raw))
+        assert not result.error
+        assert result.document["items"] == [[datetime(2024, 11, 1, 12, tzinfo=timezone.utc)]]
+
+
+def _temporal_input(tmp_path, fmt, values):
+    path = tmp_path / f"temporal.{fmt}"
+    if fmt == "csv":
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["key", "v"])
+            for index, value in enumerate(values, 1):
+                writer.writerow([f"{index:04d}", json.dumps(value)])
+    else:
+        pq.write_table(
+            pa.table({
+                "key": [f"{index:04d}" for index in range(1, len(values) + 1)],
+                "v": pa.array(values, type=pa.list_(pa.string())),
+            }),
+            path,
+        )
+    return path
+
+
+def _temporal_draft(tmp_path, fmt, values, target, name):
+    path = _temporal_input(tmp_path, fmt, values)
+    db = tmp_path / "metadata.duckdb"
+    result = run_probe([str(path)], tmp_path / name, catalog=str(db), dataset_name=name)
+    svc = Controlled(control=Control.local(db), work_root=tmp_path)
+    draft = svc.build_draft(svc.inspect_probe(result), target)
+    draft.id_rule = {"mode": "source", "source": "key"}
+    draft.on_invalid = "quarantine"
+    for item in draft.fields:
+        if item["source"] == "key":
+            item.update(type="string", nullable=True)
+    return svc, draft
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+@pytest.mark.parametrize(
+    "backend,kind,policy,value,expected,invalid,code,physical",
+    [
+        ("postgresql", "array<timestamp>", "utc_naive", "2024-11-01T12:00:00+03:00",
+         datetime(2024, 11, 1, 9), "not-a-timestamp", "INVALID_TIMESTAMP", "TIMESTAMP[]"),
+        ("mongodb", "array<date>", "utc_midnight", "2024-11-01",
+         datetime(2024, 11, 1, tzinfo=timezone.utc), "2024-13-01", "INVALID_DATE", "array<datetime>"),
+    ],
+    ids=["postgresql-timestamp", "mongodb-date"],
+)
+def test_f08_preview_service_member_time_policy(
+    tmp_path, fmt, backend, kind, policy, value, expected, invalid, code, physical
+):
+    path = _temporal_input(tmp_path, fmt, [[value], [invalid]])
+    db = tmp_path / "metadata.duckdb"
+    result = run_probe([str(path)], tmp_path / "probe", catalog=str(db), dataset_name=f"temporal_{fmt}")
+    svc = Controlled(control=Control.local(db), work_root=tmp_path)
+    target = Target.postgres("db", "public", "t") if backend == "postgresql" else Target.mongo("db", "records")
+    draft = svc.build_draft(svc.inspect_probe(result), target)
+    draft.id_rule = {"mode": "source", "source": "key"}
+    for item in draft.fields:
+        if item["source"] == "key":
+            item.update(type="string", nullable=True)
+        else:
+            item.update(
+                type=kind,
+                nullable=True,
+                time_policy=policy,
+                members=[{"path": "$/[]", "nullable": False}],
+            )
+    assert svc.validate_draft(draft).valid
+    preview = svc.preview_draft(draft)
+    assert preview.physical_types["v"] == physical
+    assert preview.rows[0].document["v"] == [expected]
+    assert (preview.rows[1].error.code, preview.rows[1].error.path) == (code, ("v", 0))
+    conn = Connection.direct("fake")
+    review = svc.check_target(draft, connection=conn)
+    plan = svc.approve_plan(
+        draft, connection=conn, review_id=review.review_id, reviewer="review", request_id=f"approve-{fmt}"
+    )
+    run = svc.create_run(plan.plan_id, request_id=f"create-{fmt}")
+    approved = IngestionService(control=svc._store.control, work_root=tmp_path).preview(run.run_id)
+    assert approved.rows[0].document == preview.rows[0].document | {"run_id": run.run_id}
+    assert (approved.rows[1].error.code, approved.rows[1].error.path) == (code, ("v", 0))
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+def test_f08_member_type_change_preview_and_approval(tmp_path, fmt):
+    values = [
+        ["2024-11-01T12:00:00Z"],
+        ["2024-11-02T13:00:00Z"],
+        ["2024-11-01T12:00:00Z", "2024-11-02T13:00:00Z", "bad"],
+    ]
+    svc, draft = _temporal_draft(
+        tmp_path, fmt, values, Target.mongo("db", "records"), f"member_type_change_{fmt}"
+    )
+    item = next(f for f in draft.fields if f["source"] == "v")
+    members = [{"path": "$/[]", "type": "datetime", "nullable": False}]
+    item.update(type="array<date>", nullable=True, time_policy="utc_midnight", members=members)
+    assert svc.validate_draft(draft).valid
+    preview = svc.preview_draft(draft)
+    assert preview.physical_types["v"] == "array<datetime>"
+    assert preview.rows[0].document["v"] == [datetime(2024, 11, 1, 12, tzinfo=timezone.utc)]
+    assert preview.rows[1].document["v"] == [datetime(2024, 11, 2, 13, tzinfo=timezone.utc)]
+    assert (preview.rows[2].error.code, preview.rows[2].error.path) == ("INVALID_DATETIME", ("v", 2))
+    conn = Connection.direct("fake")
+    review = svc.check_target(draft, connection=conn)
+    assert not review.blockers
+    plan = svc.approve_plan(
+        draft,
+        connection=conn,
+        review_id=review.review_id,
+        reviewer="review",
+        request_id=f"approve-member-type-{fmt}",
+    )
+    approved_field = next(f for f in plan.payload["fields"] if f["source"] == "v")
+    assert approved_field["time_policy"] == "utc_midnight"
+    assert approved_field["members"] == members
+    assert "time_policy" not in approved_field["members"][0]
+    run = svc.create_run(plan.plan_id, request_id=f"create-member-type-{fmt}")
+    approved = IngestionService(control=svc._store.control, work_root=tmp_path).preview(run.run_id)
+    assert approved.rows[0].document == preview.rows[0].document | {"run_id": run.run_id}
+    assert approved.rows[1].document == preview.rows[1].document | {"run_id": run.run_id}
+    assert (approved.rows[2].error.code, approved.rows[2].error.path) == ("INVALID_DATETIME", ("v", 2))
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+def test_f08_member_same_type_restated_and_explicit_null(tmp_path, fmt):
+    svc, draft = _temporal_draft(
+        tmp_path,
+        fmt,
+        [["2024-11-01"], ["2024-11-02"]],
+        Target.mongo("db", "records"),
+        f"member_same_type_{fmt}",
+    )
+    item = next(f for f in draft.fields if f["source"] == "v")
+    item.update(
+        type="array<date>",
+        nullable=True,
+        time_policy="utc_midnight",
+        members=[{"path": "$/[]", "nullable": False}],
+    )
+    assert svc.validate_draft(draft).valid
+    item["members"] = [{"path": "$/[]", "type": "date", "nullable": False}]
+    assert svc.validate_draft(draft).valid
+    preview = svc.preview_draft(draft)
+    assert preview.physical_types["v"] == "array<datetime>"
+    assert [row.document["v"] for row in preview.rows] == [
+        [datetime(2024, 11, 1, tzinfo=timezone.utc)],
+        [datetime(2024, 11, 2, tzinfo=timezone.utc)],
+    ]
+    item["members"] = [{"path": "$/[]", "type": "date", "nullable": False, "time_policy": None}]
+    assert svc.validate_draft(draft).errors == ("Explicit BSON conversion required",)
+    with pytest.raises(ValueError, match="Explicit BSON"):
+        svc.preview_draft(draft)
+    conn = Connection.direct("fake")
+    with pytest.raises(ValueError, match="Explicit BSON"):
+        svc.check_target(draft, connection=conn)
+    item["members"] = [{"path": "$/[]", "type": "datetime", "nullable": False, "time_policy": "utc_midnight"}]
+    assert svc.validate_draft(draft).errors == ("Invalid time_policy for target and field type",)
+    with pytest.raises(ValueError, match="Invalid time_policy"):
+        svc.preview_draft(draft)
+    with pytest.raises(ValueError, match="Invalid time_policy"):
+        svc.check_target(draft, connection=conn)
+    with pytest.raises(ValueError, match="Invalid time_policy"):
+        svc.approve_plan(
+            draft,
+            connection=conn,
+            review_id="invalid",
+            reviewer="review",
+            request_id=f"blocked-member-policy-{fmt}",
+        )
+    item["members"] = [{"path": "$/[]", "type": "datetime", "nullable": False}]
+    assert svc.validate_draft(draft).valid
+
+
 def test_f03_frozen_function_single_bind(preview_case, tmp_path):
     svc, r = preview_case
     d = svc.build_draft(svc.inspect_probe(r), Target.postgres("db", "schema", "t"))
@@ -968,3 +1343,150 @@ def test_struct_projection_batches_and_precision(tmp_path, monkeypatch):
     dup = pa.StructArray.from_arrays([pa.array([1]), pa.array([2])], names=["x", "x"])
     with pytest.raises(SourceError, match="Duplicate STRUCT"):
         next(readers._materialize(pa.record_batch([dup], names=["v"]), ["v"]))
+
+
+def test_f02_materialize_keeps_projection_boundary():
+    # A literal "a.b" column and a STRUCT "a" can coexist; requesting only the
+    # literal must never emit the struct, even when the caller pre-set simple.
+    batch = pa.record_batch([pa.array([1, 2]), pa.array([{"b": 9}, {"b": 8}])], names=["a.b", "a"])
+    assert list(readers._materialize(batch, ["a.b"])) == [{"a.b": 1}, {"a.b": 2}]
+    assert list(readers._materialize(batch, ["a.b"], True)) == [{"a.b": 1}, {"a.b": 2}]
+    assert list(readers._materialize(batch, ["a"], True)) == [{"a": {"b": 9}}, {"a": {"b": 8}}]
+
+
+@pytest.mark.parametrize("pg", [False, True])
+def test_compiled_nested_matches_general_walker(pg):
+    from ingestion import transform as tf
+    from ingestion.models import FieldError
+    from ingestion.nested import Fallback, compile_nested, convert_nested, member_tree
+
+    rule = field("array<object>", members=[
+        {"path": "$/[]/x", "type": "int32", "nullable": False},
+        {"path": "$/[]/y", "type": "string", "missing": "null"},
+        {"path": "$/[]/z", "type": "json"},
+    ])
+    leaf = lambda v, spec, where: tf.scalar(v, spec, where, pg)
+    members = member_tree(rule["members"])
+    compiled = compile_nested(rule, pg, tf._primitive)
+    values = [
+        [{"x": 1, "z": {"a": [1, Decimal("1.5")]}}, {"x": 2, "y": "s", "z": None}],
+        [{"x": "3"}],
+        [{"x": None}],
+        [{"x": 1, "y": 2, "z": {"k": "中"}}],
+        [{"x": 1, "z": {"bad": float("nan")}}],
+        "not a list",
+        None,
+        [1],
+    ]
+    for value in values:
+        try:
+            expected = convert_nested(value, rule, pg, leaf, members)
+        except FieldError as exc:
+            expected = ("error", exc.code, exc.path)
+        try:
+            actual = compiled(value)
+        except Fallback:
+            try:
+                actual = convert_nested(value, rule, pg, leaf, members)
+            except FieldError as exc:
+                actual = ("error", exc.code, exc.path)
+        assert actual == expected
+
+
+@pytest.mark.parametrize(
+    "pg, rule_kwargs, values, expected_or_error",
+    [
+        (
+            False,
+            {"kind": "array<date>", "time_policy": "utc_midnight",
+             "members": [{"path": "$/[]", "type": "datetime", "nullable": False}]},
+            ["2024-11-01T12:00:00Z", "2024-11-02T13:00:00Z"],
+            [datetime(2024, 11, 1, 12, tzinfo=timezone.utc), datetime(2024, 11, 2, 13, tzinfo=timezone.utc)],
+        ),
+        (
+            False,
+            {"kind": "array<date>", "time_policy": "utc_midnight",
+             "members": [{"path": "$/[]", "type": "datetime", "nullable": False}]},
+            ["2024-11-01T12:00:00Z", "bad"],
+            ("error", "INVALID_DATETIME", ("items", 1)),
+        ),
+        (
+            False,
+            {"kind": "array<date>", "time_policy": "utc_midnight",
+             "members": [{"path": "$/[]", "type": "date", "nullable": False}]},
+            ["2024-11-01", "2024-11-02"],
+            [datetime(2024, 11, 1, tzinfo=timezone.utc), datetime(2024, 11, 2, tzinfo=timezone.utc)],
+        ),
+        (
+            True,
+            {"kind": "array<timestamp>", "time_policy": "utc_naive",
+             "members": [{"path": "$/[]", "type": "timestamp", "nullable": False}]},
+            ["2024-11-01T12:00:00Z", "2024-11-02T13:00:00+03:00"],
+            [datetime(2024, 11, 1, 12), datetime(2024, 11, 2, 10)],
+        ),
+        (
+            True,
+            {"kind": "array<timestamp>", "time_policy": "utc_naive",
+             "members": [{"path": "$/[]", "type": "timestamp", "nullable": False, "time_policy": None}]},
+            ["2024-11-01T12:00:00+03:00"],
+            ("error", "INVALID_TIMESTAMP", ("items", 0)),
+        ),
+        (
+            False,
+            {"kind": "array<date>", "time_policy": "utc_midnight",
+             "members": [{"path": "$/[]", "type": "date", "nullable": False, "time_policy": None}]},
+            ["2024-11-01"],
+            ("error", "INVALID_DATE", ("items", 0)),
+        ),
+        (
+            False,
+            {"kind": "array<json>",
+             "members": [{"path": "$/[]", "type": "array<date>", "time_policy": "utc_midnight"},
+                         {"path": "$/[]/[]", "nullable": False}]},
+            [["2024-11-01"]],
+            [[datetime(2024, 11, 1, tzinfo=timezone.utc)]],
+        ),
+        (
+            False,
+            {"kind": "array<object>",
+             "members": [{"path": "$/[]/x", "type": "string"},
+                         {"path": "$/[]/at", "type": "date", "time_policy": "utc_midnight",
+                          "missing": "null"}]},
+            [{"x": "a"}],
+            [{"x": "a", "at": None}],
+        ),
+    ],
+    ids=[
+        "mongodb-type-change",
+        "mongodb-type-change-error",
+        "mongodb-same-type",
+        "postgresql-utc-naive",
+        "postgresql-explicit-null",
+        "mongodb-explicit-null",
+        "intermediate-node",
+        "object-missing-null",
+    ],
+)
+def test_compiled_nested_matches_general_walker_temporal(pg, rule_kwargs, values, expected_or_error):
+    from ingestion import transform as tf
+    from ingestion.models import FieldError
+    from ingestion.nested import Fallback, compile_nested, convert_nested, member_tree
+
+    rule = field(**rule_kwargs)
+    members = member_tree(rule["members"])
+    leaf = lambda v, spec, where: tf.scalar(v, spec, where, pg)
+    compiled = compile_nested(rule, pg, tf._primitive)
+    for raw in (json.dumps(values), values):
+        try:
+            expected = convert_nested(raw, rule, pg, leaf, members)
+        except FieldError as exc:
+            expected = ("error", exc.code, exc.path)
+        try:
+            actual = compiled(raw)
+        except Fallback:
+            try:
+                actual = convert_nested(raw, rule, pg, leaf, members)
+            except FieldError as exc:
+                actual = ("error", exc.code, exc.path)
+        assert actual == expected
+        assert expected == expected_or_error

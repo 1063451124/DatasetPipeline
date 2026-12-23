@@ -152,13 +152,18 @@ class Outcomes:
             path = self.root / "parts" / kind / name
             table = pa.Table.from_pylist(rows, schema=schema(kind, self.integer))
             if path.exists():
+                # Reused fragments must still match value-for-value: equal counts
+                # and schema cannot distinguish swapped rows on a replay.
                 if not pq.ParquetFile(path).read().equals(table):
                     raise ValueError("Outcome fragment mismatch")
                 continue
             with atomic(path) as temp:
                 pq.write_table(table, temp)
-                if not pq.ParquetFile(temp).read().equals(table):
-                    raise ValueError("Fragment verification failed")
+                # A freshly written fragment only needs footer verification here;
+                # publish() re-reads and checks order/counts before consolidation.
+                with pq.ParquetFile(temp) as fragment:
+                    if fragment.metadata.num_rows != table.num_rows or fragment.schema_arrow != table.schema:
+                        raise ValueError("Fragment verification failed")
 
     def _stream(self, kind, watermark, writer):
         import pyarrow.parquet as pq

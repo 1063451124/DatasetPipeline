@@ -7,7 +7,7 @@ from functools import lru_cache
 from uuid import UUID, uuid5
 
 from .models import FieldError, Result, canonical, digest
-from .nested import convert_nested, member_tree
+from .nested import Fallback, compile_nested, convert_nested, member_tree
 from .temporal import TIME_TYPES, convert_time
 
 GENERATED_V1 = UUID("762999dd-edca-5b3a-89fb-5193009cbd70")
@@ -113,6 +113,7 @@ def scalar(value, rule, path, pg):
         raise FieldError("INVALID_" + kind.upper(), path) from exc
 
 
+
 def _projection(rule, pg):
     """Resolve fixed paths, field access and coercion once per plan projection."""
     path = tuple(rule["path"])
@@ -123,11 +124,21 @@ def _projection(rule, pg):
         element = None
         if kind.startswith("array<") and not members and rule.get("storage") != "item_json_text":
             element = _primitive(kind[6:-1], pg)
+        # The bound primitive list path is already the cheapest form; the
+        # compiled tree only beats the walker for structured containers.
+        fast = compile_nested(rule, pg, _primitive) if element is None else None
 
         def leaf(value, spec, where):
             return scalar(value, spec, where, pg)
 
         def convert(value):
+            # CSV and text storage pass strings; parse them on the general
+            # path directly instead of failing the compiled tree per row.
+            if fast is not None and type(value) is not str:
+                try:
+                    return fast(value)
+                except Fallback:
+                    pass
             return convert_nested(value, rule, pg, leaf, members, element=element)
     elif kind in TIME_TYPES:
 

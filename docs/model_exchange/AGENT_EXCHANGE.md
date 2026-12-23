@@ -2,10 +2,23 @@
 
 > 本文件传递当前主干状态、角色分工与外部任务派发入口。新指令置顶，历史记录压缩归档。以项目负责人（Kevin）最终拍板、Antigravity 的需求收口与评审放行结论及 GitHub `main` 现场为准。
 
+## 2026-12-21 · PR #23 / #24 评审修复
+
+- [PR #23 `perf/ingestion-package-and-nested-fastpath`](https://github.com/1063451124/DatasetPipeline/pull/23)：按评审意见收口——编译式嵌套转换单源（`ingestion/nested.py::compile_nested`，`ingestion/transform.py` 删除重复实现）；`create_run` 回到 main 的 `ON CONFLICT DO NOTHING` + 严格比较；`_materialize` 仅在批次列与投影一致时走 `to_pylist` 快路径；`bson_values` 跳过 `item_json_text` 容器检查；`rejects` 单次打开 footer；probe 细粒度计时移出 v5 报告（`stages_seconds` 恢复 main 的固定键），改由运行目录旁路文件 `probe_timings.json` 输出（resume 时合并保留）。
+- [PR #24 `perf/ingestion-aggressive-review`](https://github.com/1063451124/DatasetPipeline/pull/24)：回退 raw BSON；修复 `_numeric` 整数分支对 HUGEINT 溢出范围的误判（仅对可证明落在 128 位内的整数类型复用 native min/max）；保留整数数组 witness 与 numeric cast 提升；已 rebase 到收口后的 #23。
+- [PR #25 `feat/service-api-wrapper`](https://github.com/1063451124/DatasetPipeline/pull/25)：搁置，不合并也不撤销。
+
 ## 2026-12-17 · PR #22 审查与现场复测
 
 - [Notebook 字段表格及 Parquet 吞吐改动](https://github.com/1063451124/DatasetPipeline/pull/22) 待审。保留逐字段说明、Schema 校验和 1.3.9 前端对拍。
 - [持续吞吐任务、复现命令、测量与跟进](parquet-throughput.md) 涉及读取、转换与目标写入计时。现场条件为源列主键和「读完剩余数据」。核对时请区分纯读取耗时与已结算行数，不用生产凭据或真实记录作提交证据。
+
+## 2026-12-16 · Hydrogen 接手与代码地图入库
+
+- **角色**：Hydrogen (High) 正式接手外部受控开发，按白名单任务包与 Harness 门禁执行；当前**无进行中分支**，等待项目负责人派发下一条指令。
+- **新增**：[代码地图与工程理解](CODE_MAP.md) —— 覆盖三层职责、端到端数据流、不可破坏契约、协作协议、legacy 对拍与已知缺口，供后续接手者零上下文阅读。
+- **本轮环境实测**（详见代码地图 §8）：Probe full/sample 扫描、报告校验与导出均通过；Ingestion 离线链路 `inspect → draft → validate → preview` 通过；真库回归改用非特权内嵌实例（`pgserver` + 官方 `mongod` 包）搭建，不依赖外部托管库。
+- **接手约束不变**：只改任务白名单文件；不改 `ops/harness/*`、`dataset_catalog/*`、`docs/model_exchange/frozen/*`、`pyproject.toml`；提交前必须取得 `[HARNESS PASS]`；严禁自行合并 `main`。
 
 ## 2026-12-15 · 主干全量收口（Probe v3.1.1 + Ingestion v2 40/40 已合入 `main`）与零上下文任务实验启动
 

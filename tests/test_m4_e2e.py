@@ -50,6 +50,102 @@ def test_resume_checkpoint(options, monkeypatch):
     assert Path(run_probe(**options, run_dir=run_dir)["report_path"]).is_file()
 
 
+def _two_partition_options(options):
+    source = Path(options["selection"])
+    another = source.with_name("part2.csv")
+    another.write_text(source.read_text())
+    options["selection"] = [str(source), str(another)]
+    return source, another
+
+
+def test_resume_checkpoint_preserves_partition_timings(options, monkeypatch):
+    from schema_probe import runner
+
+    _two_partition_options(options)
+    run_dir = Path(options["output_root"]) / "resume-timings"
+    writes = []
+    atomic = runner._atomic_json
+    def record_write(path, payload):
+        writes.append(path.name)
+        return atomic(path, payload)
+    monkeypatch.setattr(runner, "_atomic_json", record_write)
+
+    def interrupt(**event):
+        if event.get("shards_done") == 1:
+            raise InterruptedError("interrupted after first shard")
+    with pytest.raises(InterruptedError, match="first shard"):
+        run_probe(**options, run_dir=run_dir, progress=interrupt)
+
+    checkpoint_path = run_dir / "part-00001.json"
+    assert checkpoint_path.exists()
+    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    assert checkpoint["partition_id"] == "part-00001"
+    assert checkpoint["timings"]
+    assert "timings" not in checkpoint["partition"]
+    assert "probe_timings.json" not in writes
+
+    (run_dir / "probe_timings.json").write_text(
+        json.dumps({"partitions": {"part-00001": {"stale": 1.0}}}), encoding="utf-8")
+    writes.clear()
+    scanned = []
+    original = runner._scan_partition
+    def record_scan(connection, inputs, index, *args, **kwargs):
+        scanned.append(index)
+        return original(connection, inputs, index, *args, **kwargs)
+    monkeypatch.setattr(runner, "_scan_partition", record_scan)
+    result = run_probe(**options, run_dir=run_dir)
+
+    assert scanned == [1]
+    assert writes.count("probe_timings.json") == 1
+    report = json.loads(Path(result["report_path"]).read_text(encoding="utf-8"))
+    assert [part["partition_id"] for part in report["partitions"]] == ["part-00001", "part-00002"]
+    assert set(report["scan"]["stages_seconds"]) == {
+        "prepare_files", "fingerprint", "partitions", "id_check", "merge_and_validate", "register_dataset"}
+    report_text = json.dumps(report, ensure_ascii=False)
+    assert "probe_timings" not in report_text and "basic_query" not in report_text
+
+    timings = json.loads((run_dir / "probe_timings.json").read_text(encoding="utf-8"))["partitions"]
+    assert set(timings) == {"part-00001", "part-00002"}
+    assert len(timings) == 2
+    assert timings["part-00001"] == checkpoint["timings"]
+    assert timings["part-00002"]
+
+
+def test_resume_legacy_checkpoint_without_timings(options, monkeypatch):
+    from schema_probe import runner
+
+    _two_partition_options(options)
+    run_dir = Path(options["output_root"]) / "resume-legacy-timings"
+    def interrupt(**event):
+        if event.get("shards_done") == 1:
+            raise InterruptedError("interrupted after first shard")
+    with pytest.raises(InterruptedError, match="first shard"):
+        run_probe(**options, run_dir=run_dir, progress=interrupt)
+
+    checkpoint_path = run_dir / "part-00001.json"
+    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    checkpoint.pop("timings")
+    checkpoint_path.write_text(json.dumps(checkpoint), encoding="utf-8")
+    (run_dir / "probe_timings.json").write_text(
+        json.dumps({"partitions": {"part-00001": {"legacy_timing": 1.5}}}), encoding="utf-8")
+
+    scanned = []
+    original = runner._scan_partition
+    def record_scan(connection, inputs, index, *args, **kwargs):
+        scanned.append(index)
+        return original(connection, inputs, index, *args, **kwargs)
+    monkeypatch.setattr(runner, "_scan_partition", record_scan)
+    result = run_probe(**options, run_dir=run_dir)
+
+    assert scanned == [1]
+    report = json.loads(Path(result["report_path"]).read_text(encoding="utf-8"))
+    assert [part["partition_id"] for part in report["partitions"]] == ["part-00001", "part-00002"]
+    timings = json.loads((run_dir / "probe_timings.json").read_text(encoding="utf-8"))["partitions"]
+    assert set(timings) == {"part-00001", "part-00002"}
+    assert timings["part-00001"] == {"legacy_timing": 1.5}
+    assert timings["part-00002"]
+
+
 def test_excel_and_cli_audit(options, tmp_path):
     from openpyxl import load_workbook
     from schema_probe.export_xlsx import export_review_xlsx, import_review_xlsx

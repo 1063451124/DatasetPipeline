@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import functions, probe_adapter
-from .nested import member_tree
+from .nested import RULE, child_type_policy, effective_type_policy, member_tree
 from .models import Plan, PlanDraft, Target, Validation, canonical, digest
 from .targets.common import array_parts, projection_type, review_snapshot, type_parts
 
@@ -118,9 +118,25 @@ def _validate_members(item, pg):
             "Invalid member policy",
         )
         _require("time_policy" not in m or "type" in m, "Member time_policy requires an explicit type")
-        if "type" in m:
-            projection_type(m, pg)
-    member_tree(members)
+    tree = member_tree(members)
+
+    root_type, root_policy = effective_type_policy(item, None, None)
+    inherited_type, inherited_policy = child_type_policy(root_type, root_policy)
+
+    def walk(node, inherited_type, inherited_policy):
+        local = node.get(RULE, {})
+        if local:
+            kind, policy = effective_type_policy(local, inherited_type, inherited_policy)
+            projection_type({"type": kind, "time_policy": policy}, pg)
+        else:
+            kind, policy = inherited_type, inherited_policy
+        child_kind, child_policy = child_type_policy(kind, policy)
+        for key, branch in node.items():
+            if key != RULE:
+                walk(branch, child_kind, child_policy)
+
+    for branch in tree.values():
+        walk(branch, inherited_type, inherited_policy)
 
 
 def edit_fields(draft, indices, changes, parent=None):
