@@ -11,6 +11,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pyarrow as pa
@@ -52,6 +53,20 @@ def _pg_target_dsn():
     dsn = os.environ.get("TEST_POSTGRES_TARGET_DSN")
     assert dsn, "Set TEST_POSTGRES_TARGET_DSN for PG target tests"
     return dsn
+
+
+def _bad_pg_uri(uri, marker):
+    parsed = urlsplit(uri)
+    if parsed.scheme not in ("postgres", "postgresql") or not parsed.netloc:
+        raise ValueError("Expected a standard PostgreSQL URI with host authority")
+    host = parsed.netloc.rsplit("@", 1)[-1]
+    auth = "baduser:" + quote(marker, safe="")
+    # libpq applies query credentials after userinfo. Preserve all other options verbatim.
+    query = "&".join(
+        part for part in parsed.query.split("&")
+        if unquote(part.partition("=")[0]) not in {"user", "password"}
+    )
+    return parsed._replace(netloc=f"{auth}@{host}", query=query).geturl()
 
 
 def _mongo_uri():
@@ -225,12 +240,12 @@ def test_e01_direct_alias_pg_control_rotation_and_zero_secret_leak(tmp_path, mon
         assert r2.status == Status.COMPLETED and r2.inserted == 3
 
         # Inject secret marker into bad PG control DSN, bad PG target DSN, bad Mongo URI
-        bad_pg_ctrl = f"postgresql://baduser:{marker}@127.0.0.1:55432/ingestion_control"
+        bad_pg_ctrl = _bad_pg_uri(pg_ctrl, marker)
         with pytest.raises(Exception) as exc_ctrl:
             IngestionService(control=Control.postgres(bad_pg_ctrl), work_root=tmp_path)
         assert marker not in str(exc_ctrl.value) and "baduser" not in str(exc_ctrl.value)
 
-        bad_pg_tgt = f"postgresql://baduser:{marker}@127.0.0.1:55432/ingestion_target"
+        bad_pg_tgt = _bad_pg_uri(pg_tgt, marker)
         with pytest.raises(Exception) as exc_tgt:
             svc.check_target(panel._snapshot(), connection=Connection.direct(bad_pg_tgt))
         assert marker not in str(exc_tgt.value)
@@ -313,6 +328,122 @@ def test_e01_direct_alias_pg_control_rotation_and_zero_secret_leak(tmp_path, mon
     finally:
         with psycopg.connect(pg_tgt, autocommit=True) as pg_conn:
             pg_conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def test_e01_bad_pg_uri_preserves_endpoints_and_sslmode():
+    marker = "PR4@:/?#[]% 特殊"
+    encoded = quote(marker, safe="")
+    assert encoded != marker
+    ctrl_uri = "postgresql://ctrl_old:CtrlSecret@127.0.0.1:55661/ingestion_control?sslmode=disable"
+    old_password = uuid4().hex
+    tgt_uri = urlunsplit((
+        "postgresql", f"tgt_old:{old_password}@[::1]:55662", "/ingestion_target",
+        "sslmode=require&application_name=pr4", "",
+    ))
+    bad_ctrl = _bad_pg_uri(ctrl_uri, marker)
+    bad_tgt = _bad_pg_uri(tgt_uri, marker)
+
+    ctrl = urlsplit(bad_ctrl)
+    tgt = urlsplit(bad_tgt)
+    for parts in (ctrl, tgt):
+        assert parts.scheme == "postgresql"
+        assert parts.username == "baduser"
+        assert parts.password == encoded
+    assert ctrl.netloc == f"baduser:{encoded}@127.0.0.1:55661"
+    assert tgt.netloc == f"baduser:{encoded}@[::1]:55662"
+    assert ctrl.port == 55661 and tgt.port == 55662 and ctrl.port != tgt.port
+    assert ctrl.path == "/ingestion_control"
+    assert tgt.path == "/ingestion_target"
+    assert ctrl.query == "sslmode=disable"
+    assert tgt.query == "sslmode=require&application_name=pr4"
+    assert encoded in bad_ctrl and encoded in bad_tgt
+    assert marker not in bad_ctrl and marker not in bad_tgt
+    for secret in ("ctrl_old", "CtrlSecret", "tgt_old", old_password):
+        assert secret not in bad_ctrl and secret not in bad_tgt
+
+
+def test_e01_bad_pg_uri_removes_query_credentials_before_libpq_parsing():
+    original = uuid4().hex
+    marker = "test@:/?#% 特殊"
+    uri = (
+        "postgresql://[::1]:55662/ingestion_target?user=first&sslmode=require"
+        f"&password={original}&u%73er=second&pass%77ord={original}&application_name=a%26b"
+    )
+    bad = _bad_pg_uri(uri, marker)
+    assert urlsplit(bad).query == "sslmode=require&application_name=a%26b"
+    assert original not in bad
+    params = psycopg.conninfo.conninfo_to_dict(bad)
+    assert (params["user"], params["password"]) == ("baduser", marker)
+    assert (params["host"], params["port"], params["dbname"]) == ("::1", "55662", "ingestion_target")
+    assert (params["sslmode"], params["application_name"]) == ("require", "a&b")
+
+
+def test_e01_bad_pg_uri_handles_missing_and_existing_userinfo():
+    marker = "PR4_TOP_SECRET_CRED_MARKER"
+    encoded = quote(marker, safe="")
+    old_password = "Old@" + uuid4().hex
+    old_encoded = quote(old_password, safe="")
+    cases = [
+        (
+            "postgresql://127.0.0.1:55661/ingestion_control?sslmode=disable",
+            "postgresql",
+            f"baduser:{encoded}@127.0.0.1:55661",
+            "/ingestion_control",
+            "sslmode=disable",
+            (),
+        ),
+        (
+            "postgres://user@db.example:55663/ingestion_target",
+            "postgres",
+            f"baduser:{encoded}@db.example:55663",
+            "/ingestion_target",
+            "",
+            ("//user@",),
+        ),
+        (
+            urlunsplit((
+                "postgresql", f"olduser:{old_encoded}@[::1]:55662", "/ingestion_target",
+                "sslmode=require", "",
+            )),
+            "postgresql",
+            f"baduser:{encoded}@[::1]:55662",
+            "/ingestion_target",
+            "sslmode=require",
+            ("olduser", old_encoded, old_password),
+        ),
+        (
+            "postgresql://old:Old@Secret@127.0.0.1:55662/ingestion_target?sslmode=require",
+            "postgresql",
+            f"baduser:{encoded}@127.0.0.1:55662",
+            "/ingestion_target",
+            "sslmode=require",
+            ("old:", "Old@Secret"),
+        ),
+    ]
+    for uri, scheme, netloc, path, query, forbidden in cases:
+        bad = _bad_pg_uri(uri, marker)
+        parts = urlsplit(bad)
+        assert parts.scheme == scheme
+        assert parts.netloc == netloc
+        assert parts.path == path
+        assert parts.query == query
+        assert bad == f"{scheme}://{netloc}{path}" + (f"?{query}" if query else "")
+        for secret in forbidden:
+            assert secret not in bad
+
+
+def test_e01_bad_pg_uri_rejects_non_uri_dsn():
+    marker = "PR4_TOP_SECRET_CRED_MARKER"
+    for uri in (
+        "host=127.0.0.1 port=55661 dbname=ingestion_control password=TopSecret sslmode=disable",
+        "postgresql:///ingestion_control?sslmode=disable",
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            _bad_pg_uri(uri, marker)
+        message = str(exc_info.value)
+        assert message == "Expected a standard PostgreSQL URI with host authority"
+        for fragment in ("127.0.0.1", "55661", "ingestion_control", "TopSecret", marker):
+            assert fragment not in message
 
 
 # ---------------------------------------------------------------------------
