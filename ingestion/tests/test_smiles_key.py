@@ -445,7 +445,7 @@ def test_literal_dot_case_conflict_guides_on_all_surfaces(smiles_panel):
 
 def test_collision_notice_redacts_secret_from_paths(smiles_panel):
     panel, _ = smiles_panel
-    panel.secret.value = "postgresql://user:supersecret@db.example:5432/ingestion"
+    panel.secret.value = "postgresql://user:supersecret@127.0.0.1:5432/ingestion"
     panel.draft.fields[0]["source"] = "supersecret"
     panel.draft.fields[0]["path"] = ["same"]
     panel.draft.fields[1]["path"] = ["same"]
