@@ -1,5 +1,22 @@
 # Agent 交换指令
 
+## 2026-12-23 · 封板交接
+
+四个代码 PR 已合入 [main 的代码基线 `47fe464`](https://github.com/1063451124/DatasetPipeline/commit/47fe464b75fe4bb1bee13dba0d6f6e36f09ca4dd)。[12 月 21–22 日的退修记录](https://github.com/1063451124/DatasetPipeline/blob/5acf9fd13f19ad86ed46732f8b2c3b8a5b39a6e0/docs/model_exchange/AGENT_EXCHANGE.md)已结清，供复现和追溯，无需重复派发。
+
+| PR | 合并提交 | 已核验行为 |
+| --- | --- | --- |
+| [#23](https://github.com/1063451124/DatasetPipeline/pull/23) | `6898b4e` | 时间策略按有效成员类型继承，旧 Plan 的 CSV 和 Parquet 重放通过。保留单文件句柄和分片断点计时。 |
+| [#24](https://github.com/1063451124/DatasetPipeline/pull/24) | `6774204` | Probe 复用安全整数极值，整数数组只转换边界证据行，保留溢出检测。 |
+| [#27](https://github.com/1063451124/DatasetPipeline/pull/27) | `6915114` | Notebook 选择「规范 SMILES 哈希」和原始源列即可预览原文、规范串和最终 ID。派生列写出与主键计算独立。 |
+| [#28](https://github.com/1063451124/DatasetPipeline/pull/28) | `47fe464` | 只改认证回归测试，使用配置的 PostgreSQL 端口，避免查询参数覆盖模拟凭据。 |
+
+**运行口径**　默认结算包为 4,096 行，默认字节上限 32 MiB。Parquet 读取器默认批次为 65,536 行。PostgreSQL 控制库仍使用短连接。保留同键异值冲突检查，不引入常规批内预去重。
+
+**验收记录**　Python 3.10.22、DuckDB 1.5.6、MongoDB 7.0.14、PostgreSQL 16.2。组合版全量 468 项通过。此后仅调整两份测试文件，两文件及 P04 共 49 项复测通过。按最终收集的节点名核对，469 项均有通过记录。离线 wheel 源码外冒烟、仓库基线与卫生检查通过。合入文档前的代码树为 `44bf69028a6e8d5922c631eca84aa86343925892`。
+
+**范围**　[#25 服务 API](https://github.com/1063451124/DatasetPipeline/pull/25#pullrequestreview-6403931837) 继续搁置，未进入封板版本。后续工作按项目负责人新指令启动。
+
 > 本文件传递当前主干状态、角色分工与外部任务派发入口。新指令置顶，历史记录压缩归档。以项目负责人（Kevin）最终拍板、Antigravity 的需求收口与评审放行结论及 GitHub `main` 现场为准。
 
 ## 2026-12-21 · PR #23 / #24 评审修复
