@@ -129,41 +129,66 @@ def _scalar(connection, relation: str, column: str, dtype, partition_id: str, li
         _add(detail, "bool_counts", started)
     if kind in {"integer", "decimal"}:
         started = perf_counter()
-        obs.numeric, numeric_evidence = _numeric(connection, relation, name, kind, partition_id, limit)
+        # Only signed/unsigned integer types that are provably within signed 128-bit
+        # range can reuse the base aggregate extrema; UHUGEINT may exceed 2^127 - 1
+        # and must go through try_cast so overflow is reported instead of leaked.
+        extrema = ({"low": low, "high": high}
+                   if kind == "integer" and dtype.id in _NATIVE_INT128_TYPES else {})
+        obs.numeric, numeric_evidence = _numeric(
+            connection, relation, name, kind, partition_id, limit, **extrema
+        )
         obs.evidence.extend(numeric_evidence)
         _add(detail, "numeric_envelope", started)
     return obs
 
 
+_NATIVE_INT128_TYPES = frozenset({
+    "tinyint", "smallint", "integer", "bigint", "hugeint",
+    "utinyint", "usmallint", "uinteger", "ubigint",
+})
+
+
 def _numeric(connection, relation: str, name: str, kind: str,
-             partition_id: str, limit: int) -> tuple[NumericEnvelope, list]:
+             partition_id: str, limit: int, *, low=None, high=None) -> tuple[NumericEnvelope, list]:
+    # Integer extrema are reusable only when the caller supplies native min/max from
+    # a type known to fit in signed 128-bit; decimal, UHUGEINT and direct calls must
+    # try_cast so out-of-range values are counted as overflow. Hoist the casts into
+    # tokens so each token is cast once instead of once per aggregate.
+    native_extrema = kind == "integer" and low is not None and high is not None
+    if native_extrema:
+        cast_columns = "NULL::HUGEINT AS huge, try_cast({0} AS DOUBLE) AS dbl".format(name)
+        extrema_select = "NULL, NULL, 0::BIGINT"
+    else:
+        cast_columns = "try_cast({0} AS HUGEINT) AS huge, try_cast({0} AS DOUBLE) AS dbl".format(name)
+        extrema_select = "min(huge), max(huge), count(*) FILTER (WHERE huge IS NULL)"
     query = f"""
         WITH tokens AS (
-            SELECT {name} AS value, ltrim(CAST({name} AS VARCHAR), '-') AS digits
+            SELECT {name} AS value, ltrim(CAST({name} AS VARCHAR), '-') AS digits, {cast_columns}
             FROM {relation} WHERE {name} IS NOT NULL
         ), metrics AS (
-            SELECT value,
+            SELECT value, huge, dbl,
                    length(ltrim(split_part(digits, '.', 1), '0')) AS integer_digits,
                    length(rtrim(split_part(digits, '.', 2), '0')) AS fraction_digits,
                    length(ltrim(replace(digits, '.', ''), '0')) AS significant_digits,
                    length(split_part(digits, '.', 2)) AS raw_fraction_digits
             FROM tokens
         )
-        SELECT count(*), min(try_cast(value AS HUGEINT)), max(try_cast(value AS HUGEINT)),
+        SELECT count(*), {extrema_select},
                max(integer_digits), max(fraction_digits),
                count(*) FILTER (WHERE value = 0), count(*) FILTER (WHERE value = 1),
-               count(*) FILTER (WHERE try_cast(value AS HUGEINT) IS NULL),
                arg_max(value, integer_digits), arg_max(value, fraction_digits),
                max(significant_digits), max(raw_fraction_digits),
-               min(try_cast(value AS DOUBLE)) FILTER (WHERE isfinite(try_cast(value AS DOUBLE))),
-               max(try_cast(value AS DOUBLE)) FILTER (WHERE isfinite(try_cast(value AS DOUBLE)))
+               min(dbl) FILTER (WHERE isfinite(dbl)),
+               max(dbl) FILTER (WHERE isfinite(dbl))
         FROM metrics
     """
-    (count, low, high, left, right, zeros, ones, overflow, left_value, right_value,
+    (count, cast_low, cast_high, overflow, left, right, zeros, ones, left_value, right_value,
      significant, fraction, approximate_min, approximate_max) = connection.execute(query).fetchone()
+    if native_extrema:
+        cast_low, cast_high, overflow = low, high, 0
     numeric = NumericEnvelope(
-        observed_numeric=count, integer_min128=low if kind == "integer" else None,
-        integer_max128=high if kind == "integer" else None,
+        observed_numeric=count, integer_min128=cast_low if kind == "integer" else None,
+        integer_max128=cast_high if kind == "integer" else None,
         int128_overflow_count=overflow if kind == "integer" else 0,
         exact_integer_digits_max=left, exact_fraction_digits_max=right,
         significant_digits_max=significant, fraction_digits_max=fraction,
@@ -232,13 +257,9 @@ def _array(connection, relation: str, column: str, dtype, partition_id: str, lim
 
 def _integer_array(connection, relation: str, name: str, result: FieldObservation,
                    partition_id: str, limit: int) -> None:
-    low, high, measured, min_witness, max_witness = connection.execute(f"""
+    low, high, measured = connection.execute(f"""
         SELECT min(list_min({name})), max(list_max({name})),
-               count(*) FILTER (WHERE list_min({name}) IS NOT NULL),
-               arg_min(struct_pack(value := left(CAST({name} AS VARCHAR), {limit}),
-                                   original_length := length(CAST({name} AS VARCHAR))), list_min({name})),
-               arg_max(struct_pack(value := left(CAST({name} AS VARCHAR), {limit}),
-                                   original_length := length(CAST({name} AS VARCHAR))), list_max({name}))
+               count(*) FILTER (WHERE list_min({name}) IS NOT NULL)
         FROM {relation}
     """).fetchone()
     if measured:
@@ -246,12 +267,19 @@ def _integer_array(connection, relation: str, name: str, result: FieldObservatio
                       if -(1 << (bits - 1)) <= low <= high < (1 << (bits - 1))), 129)
         low_width = next((bits for bits in (8, 16, 32, 64, 128)
                           if -(1 << (bits - 1)) <= low < (1 << (bits - 1))), 129)
-        witness = min_witness if low_width == width else max_witness
+        use_min = low_width == width
+        # Cast only the single witness row instead of every row in the column.
+        selector = "list_min" if use_min else "list_max"
+        value, original_length = connection.execute(
+            f"SELECT left(CAST({name} AS VARCHAR), ?), length(CAST({name} AS VARCHAR)) "
+            f"FROM {relation} WHERE {selector}({name}) = ? LIMIT 1",
+            [limit, low if use_min else high],
+        ).fetchone()
         result.nested.arrays_with_integers = measured
         result.nested.max_array_width = width
         result.evidence.append(EvidenceItem(
-            witness["value"], "json_array", partition_id, witness["original_length"],
-            len(witness["value"]) < witness["original_length"], ["array_integer_width"],
+            value, "json_array", partition_id, original_length,
+            len(value) < original_length, ["array_integer_width"],
             "boundary", width, "native_value_as_text",
         ))
 
