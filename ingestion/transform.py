@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN, getcontext
 from functools import lru_cache
 from uuid import UUID, uuid5
 
-from .models import FieldError, Result, canonical, digest
+from .models import FieldError, KeyPreview, Result, canonical, digest
 from .nested import Fallback, compile_nested, convert_nested, member_tree
 from .temporal import TIME_TYPES, convert_time
 
@@ -174,7 +174,7 @@ def _molecule(text, path):
 
 
 class Transform:
-    def __init__(self, rules, functions, run_id=None):
+    def __init__(self, rules, functions, run_id=None, *, trace_key=False):
         self.id = rules["id_rule"]
         self.pg = rules["target_identity"]["backend"] == "postgresql"
         self.fields = [
@@ -183,16 +183,20 @@ class Transform:
         self.nulls = frozenset(rules["policies"]["null_tokens"])
         self.functions = functions
         self.run_id = run_id
+        self.trace_key = bool(trace_key) and self.id.get("mode") == "smiles"
 
     def _null(self, value):
         return None if isinstance(value, str) and value.strip(SPACES) in self.nulls else value
 
-    def _key(self, row, resolve):
+    def _key(self, row, resolve, trace=None):
         if self.id["mode"] == "generated":
             return generated_key(self.run_id, row.pos)
         key = resolve(self.id, ("_id",))
         if self.id["mode"] == "smiles":
-            return digest(key)[:20]
+            value = digest(key)[:20]
+            if trace is not None:
+                trace.update(canonical_smiles=key, document_id=value)
+            return value
         if isinstance(key, str) and (not key.strip() or key.strip() in self.nulls):
             raise FieldError("EMPTY_ID", ("_id",))
         if self.id["type"] == "integer":
@@ -205,6 +209,11 @@ class Transform:
 
     def __call__(self, row):
         molecules = {}
+        trace = (
+            {"raw_smiles": (row.values or {}).get(self.id.get("source"))}
+            if self.trace_key
+            else None
+        )
 
         def resolve(rule, path):
             if "function" in rule:
@@ -225,7 +234,7 @@ class Transform:
         try:
             if row.error:
                 raise FieldError(row.error, ())
-            doc = {"_id": self._key(row, resolve), "run_id": self.run_id}
+            doc = {"_id": self._key(row, resolve, trace), "run_id": self.run_id}
             for rule, path, source, convert in self.fields:
                 raw = row.values[source] if source is not None else resolve(rule, path)
                 value = self._null(raw)
@@ -241,8 +250,16 @@ class Transform:
                 for key in path[:-1]:
                     target = target.setdefault(key, {})
                 target[path[-1]] = value
-            return Result(row, doc)
+            return Result(row, doc, key_preview=self._key_preview(trace))
         except FieldError as exc:
-            return Result(row, None, exc)
+            return Result(row, None, exc, self._key_preview(trace))
         except RecursionError:
-            return Result(row, None, FieldError("DEPTH_LIMIT", path))
+            return Result(row, None, FieldError("DEPTH_LIMIT", path), self._key_preview(trace))
+
+    @staticmethod
+    def _key_preview(trace):
+        if trace is None:
+            return None
+        return KeyPreview(
+            trace.get("raw_smiles"), trace.get("canonical_smiles"), trace.get("document_id")
+        )

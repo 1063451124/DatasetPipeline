@@ -48,7 +48,7 @@ def _samples(rules, run_id, namespace, physical_types, limit, positions, *, sele
             raise ValueError("Duplicate positions or preview limit exceeded")
         if selection is not None and not set(wanted).issubset(selection):
             raise ValueError("Invalid repair preview position")
-    transform = Transform(rules, namespace, run_id)
+    transform = Transform(rules, namespace, run_id, trace_key=True)
     results = {}
     columns = projection(rules)
     for part in parts:
@@ -125,6 +125,10 @@ class IngestionService:
 
     def validate_draft(self, draft: PlanDraft, *, python_file=None) -> Validation:
         return review.validate_draft(draft, python_file=python_file)
+
+    def diagnose_paths(self, fields, derived=(), *, pg=False):
+        """Return path conflicts for the current form draft without normalizing or touching storage."""
+        return review.diagnose_paths(fields, derived, pg=pg)
 
     @staticmethod
     def field_types():
