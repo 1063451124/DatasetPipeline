@@ -11,7 +11,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pyarrow as pa
@@ -61,7 +61,12 @@ def _bad_pg_uri(uri, marker):
         raise ValueError("Expected a standard PostgreSQL URI with host authority")
     host = parsed.netloc.rsplit("@", 1)[-1]
     auth = "baduser:" + quote(marker, safe="")
-    return parsed._replace(netloc=f"{auth}@{host}").geturl()
+    # libpq applies query credentials after userinfo. Preserve all other options verbatim.
+    query = "&".join(
+        part for part in parsed.query.split("&")
+        if unquote(part.partition("=")[0]) not in {"user", "password"}
+    )
+    return parsed._replace(netloc=f"{auth}@{host}", query=query).geturl()
 
 
 def _mongo_uri():
@@ -330,7 +335,11 @@ def test_e01_bad_pg_uri_preserves_endpoints_and_sslmode():
     encoded = quote(marker, safe="")
     assert encoded != marker
     ctrl_uri = "postgresql://ctrl_old:CtrlSecret@127.0.0.1:55661/ingestion_control?sslmode=disable"
-    tgt_uri = "postgresql://tgt_old:TgtSecret@[::1]:55662/ingestion_target?sslmode=require&application_name=pr4"
+    old_password = uuid4().hex
+    tgt_uri = urlunsplit((
+        "postgresql", f"tgt_old:{old_password}@[::1]:55662", "/ingestion_target",
+        "sslmode=require&application_name=pr4", "",
+    ))
     bad_ctrl = _bad_pg_uri(ctrl_uri, marker)
     bad_tgt = _bad_pg_uri(tgt_uri, marker)
 
@@ -349,13 +358,31 @@ def test_e01_bad_pg_uri_preserves_endpoints_and_sslmode():
     assert tgt.query == "sslmode=require&application_name=pr4"
     assert encoded in bad_ctrl and encoded in bad_tgt
     assert marker not in bad_ctrl and marker not in bad_tgt
-    for secret in ("ctrl_old", "CtrlSecret", "tgt_old", "TgtSecret"):
+    for secret in ("ctrl_old", "CtrlSecret", "tgt_old", old_password):
         assert secret not in bad_ctrl and secret not in bad_tgt
+
+
+def test_e01_bad_pg_uri_removes_query_credentials_before_libpq_parsing():
+    original = uuid4().hex
+    marker = "test@:/?#% 特殊"
+    uri = (
+        "postgresql://[::1]:55662/ingestion_target?user=first&sslmode=require"
+        f"&password={original}&u%73er=second&pass%77ord={original}&application_name=a%26b"
+    )
+    bad = _bad_pg_uri(uri, marker)
+    assert urlsplit(bad).query == "sslmode=require&application_name=a%26b"
+    assert original not in bad
+    params = psycopg.conninfo.conninfo_to_dict(bad)
+    assert (params["user"], params["password"]) == ("baduser", marker)
+    assert (params["host"], params["port"], params["dbname"]) == ("::1", "55662", "ingestion_target")
+    assert (params["sslmode"], params["application_name"]) == ("require", "a&b")
 
 
 def test_e01_bad_pg_uri_handles_missing_and_existing_userinfo():
     marker = "PR4_TOP_SECRET_CRED_MARKER"
     encoded = quote(marker, safe="")
+    old_password = "Old@" + uuid4().hex
+    old_encoded = quote(old_password, safe="")
     cases = [
         (
             "postgresql://127.0.0.1:55661/ingestion_control?sslmode=disable",
@@ -374,12 +401,15 @@ def test_e01_bad_pg_uri_handles_missing_and_existing_userinfo():
             ("//user@",),
         ),
         (
-            "postgresql://olduser:Old%40Secret@[::1]:55662/ingestion_target?sslmode=require",
+            urlunsplit((
+                "postgresql", f"olduser:{old_encoded}@[::1]:55662", "/ingestion_target",
+                "sslmode=require", "",
+            )),
             "postgresql",
             f"baduser:{encoded}@[::1]:55662",
             "/ingestion_target",
             "sslmode=require",
-            ("olduser", "Old%40Secret", "Old@Secret"),
+            ("olduser", old_encoded, old_password),
         ),
         (
             "postgresql://old:Old@Secret@127.0.0.1:55662/ingestion_target?sslmode=require",
