@@ -8,7 +8,7 @@ from threading import local
 from uuid import UUID, uuid5
 
 from .models import FieldError, KeyPreview, Result, canonical, digest
-from .nested import Fallback, compile_nested, convert_nested, member_tree
+from .nested import FLAG_VALUES, Fallback, compile_nested, convert_nested, member_tree
 from .temporal import TIME_TYPES, convert_time
 
 GENERATED_V1 = UUID("762999dd-edca-5b3a-89fb-5193009cbd70")
@@ -78,15 +78,11 @@ def _number(value, quantum):
     return 0.0 if result == 0 else result
 
 
-_FLAG_VALUES = {0: False, 1: True, None: None}
-_FLAG_TYPES = frozenset((bool, int, type(None)))
-
-
 def _boolean(value):
     if type(value) is bool:
         return value
-    if type(value) is int and value in _FLAG_VALUES:
-        return _FLAG_VALUES[value]
+    if type(value) is int and value in FLAG_VALUES:
+        return FLAG_VALUES[value]
     if type(value) is str:
         token = value.strip().lower()
         if token in ("0", "1", "true", "false"):
@@ -159,14 +155,6 @@ def _projection(rule, pg):
             return scalar(value, spec, where, pg)
 
         def convert(value):
-            if element is _boolean and type(value) is list:
-                # Python hashes 1.0 and Decimal(1) like 1. Check types before
-                # bulk lookup, and keep the original list for other projections.
-                try:
-                    if set(map(type, value)) <= _FLAG_TYPES:
-                        return list(map(_FLAG_VALUES.__getitem__, value))
-                except (KeyError, TypeError):
-                    pass  # The normal walker locates the offending index.
             # CSV and text storage pass strings; parse them on the general
             # path directly instead of failing the compiled tree per row.
             if fast is not None and type(value) is not str:

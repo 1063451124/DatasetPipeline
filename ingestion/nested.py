@@ -10,6 +10,8 @@ from .models import FieldError, MapEntries
 from .temporal import TIME_TYPES, convert_time
 
 
+FLAG_VALUES = {0: False, 1: True, None: None}
+_FLAG_TYPES = frozenset((bool, int, type(None)))
 RULE = ()  # Path keys are strings, None is the array wildcard.
 
 
@@ -146,6 +148,17 @@ def child_type_policy(kind, policy):
     return None, None
 
 
+def _flag_list(values):
+    # Python considers 1.0 and Decimal(1) equal to 1. Check exact types
+    # before looking up flags, and never mutate a shared source list.
+    try:
+        if set(map(type, values)) <= _FLAG_TYPES:
+            return list(map(FLAG_VALUES.__getitem__, values))
+    except (KeyError, TypeError):
+        pass
+    return None
+
+
 def convert_nested(value, rule, pg, scalar, members, *, element=None):
     root = tuple(rule["path"])
     text = rule.get("storage") == "item_json_text"
@@ -156,6 +169,10 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
     # converters already enforce signed range, finite values and valid text.
     # On malformed input use the general walker for exact error codes and paths.
     if element is not None and type(value) is list:
+        if rule["type"] == "array<boolean>":
+            flags = _flag_list(value)
+            if flags is not None:
+                return flags
         try:
             return [None if x is None else element(x) for x in value]
         except (ValueError, InvalidOperation, OverflowError):

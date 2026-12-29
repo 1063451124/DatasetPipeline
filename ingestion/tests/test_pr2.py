@@ -1552,3 +1552,42 @@ def test_truncation_respects_live_context_after_binding():
         active.Emax = 2
         assert convert(row(1000)).error.code == "INVALID_FLOAT64"
     assert convert(row(1000)).document["items"] == 1000.0
+
+
+@pytest.mark.parametrize("storage", ["csv", "parquet_text", "parquet_list"])
+def test_flag_projection_after_source_decoding(tmp_path, storage, monkeypatch):
+    from ingestion import nested
+
+    values = [[1, 0, None] * 64, [0, 1, -1], []]
+    text = [json.dumps(v) for v in values]
+    path = tmp_path / ("input.csv" if storage == "csv" else "input.parquet")
+    if storage == "csv":
+        with path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["v", "n"])
+            writer.writerows((v, "-1.239") for v in text)
+    else:
+        column = text if storage == "parquet_text" else values
+        pq.write_table(pa.table({"v": column, "n": [-1.239] * 3}), path)
+
+    observed = []
+    original = nested._flag_list
+
+    def measure(items):
+        result = original(items)
+        observed.append(result is not None)
+        return result
+
+    monkeypatch.setattr(nested, "_flag_list", measure)
+    convert = transform([
+        field("array<boolean>"),
+        field("float64", source="n", path=["amount"], truncate_places=2),
+    ], pg=False)
+    with SourceReader.open(binding(path, ["v", "n"], 3)) as reader:
+        good, bad, empty = map(convert, reader.read_batch(3))
+    assert observed == [True, False, True]
+    assert good.document["amount"] == -1.23 and empty.document["items"] == []
+    assert good.document["items"][0] is True and good.document["items"][1] is False
+    assert good.document["items"][2] is None
+    assert good.source.values["v"] == (values[0] if storage == "parquet_list" else text[0])
+    assert (bad.error.code, bad.error.path) == ("INVALID_BOOLEAN", ("items", 2))
