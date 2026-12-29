@@ -3,6 +3,7 @@
 import json
 
 from ..models import Outcome, sanitize_text
+from .bson_values import EncodedResult
 
 ROW_ERRORS = {22, 52, 53, 55, 56, 57, 121, 171, 201, 357, 378, 10334, 11000, 16755}
 
@@ -26,11 +27,12 @@ def _validation_detail(err):
 
 
 class OrderedWriter:
-    def __init__(self, col, projection, policies, hello, options):
+    def __init__(self, col, projection, policies, hello, options, *, plain=False):
         self.col = col
         self.projection = projection
         self.compare = policies["check_conflicts"]
         self.quarantine = policies["quarantine_write_errors"]
+        self.sparse_lookup = plain and self.quarantine
         # Mongo accepts one insert_many up to maxWriteBatchSize docs and
         # maxMessageSizeBytes (16 MiB on 3.6+) per message; leave 16 KiB for
         # command overhead. Prefer the server's limits over tiny client defaults.
@@ -110,17 +112,20 @@ class OrderedWriter:
                 raise ConnectionError("UNCERTAIN") from None
             raise
 
-    def _group(self, rows, indices, done, *, trigger=None):
+    def _group(self, rows, indices):
         groups = {}
         for i in indices:
             groups.setdefault(rows[i].document["_id"], []).append(i)
-        found = self.lookup(groups, values=self.compare)
-        if trigger is not None and trigger not in found:
+        return groups
+
+    def _resolve_duplicates(self, rows, groups, done, trigger, *, scan_suffix):
+        keys = groups if scan_suffix else (trigger,)
+        found = self.lookup(keys, values=self.compare)
+        if trigger not in found:
             raise ConnectionError("UNCERTAIN")
         for key, actual in found.items():
             for i in groups.pop(key):
                 done[i] = self._duplicate(rows[i], actual, False)
-        return groups
 
     def write_batch(self, rows, done, *, recover=False):
         """Fill confirmed slots in place. Unresolved slots survive a lost reply."""
@@ -133,8 +138,9 @@ class OrderedWriter:
                     done[i] = self._duplicate(rows[i], doc, True)
             todo = [i for i in todo if i not in done]
         groups = None
+        suffix_checked = False
         while todo:
-            docs = [rows[i].document for i in todo]
+            docs = [rows[i].wire if isinstance(rows[i], EncodedResult) else rows[i].document for i in todo]
             count, reason, detail = self._insert(docs)
             for i in todo[:count]:
                 done[i] = Outcome(rows[i], "inserted")
@@ -146,14 +152,16 @@ class OrderedWriter:
             failed = todo[count]
             key = rows[failed].document["_id"]
             if reason == "duplicate":
+                # Preserve T1 grouping and source order. For an isolated collision
+                # only fetch that key. A second collision switches to one batched
+                # lookup of the remaining groups, bounding the extra round trips.
                 if groups is None:
-                    groups = self._group(rows, todo[count:], done, trigger=key)
+                    groups = self._group(rows, todo[count:])
+                    scan = recover or not self.sparse_lookup
                 else:
-                    found = self.lookup([key], values=self.compare)
-                    if key not in found:
-                        raise ConnectionError("UNCERTAIN")
-                    for i in groups.pop(key):
-                        done[i] = self._duplicate(rows[i], found[key], False)
+                    scan = not suffix_checked
+                self._resolve_duplicates(rows, groups, done, key, scan_suffix=scan)
+                suffix_checked = suffix_checked or scan
             elif not self.quarantine:
                 return failed, reason
             else:

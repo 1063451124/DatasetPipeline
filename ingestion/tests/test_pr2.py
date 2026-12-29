@@ -1591,3 +1591,38 @@ def test_flag_projection_after_source_decoding(tmp_path, storage, monkeypatch):
     assert good.document["items"][2] is None
     assert good.source.values["v"] == (values[0] if storage == "parquet_list" else text[0])
     assert (bad.error.code, bad.error.path) == ("INVALID_BOOLEAN", ("items", 2))
+
+
+@pytest.mark.parametrize("pg", [False, True])
+def test_compiled_scalar_paths_and_nulls(pg):
+    project = transform(
+        [field("int32", path=["a.b"]), field("string", path=["a", "b"])],
+        pg=pg, nulls=("NA", " 42 "),
+    )
+    result = project(row(" 42 ")).document
+    assert result["a.b"] == 42 and result["a"]["b"] == " 42 "
+    assert project(row(" +003 ")).document["a.b"] == 3
+    assert project(row("\u00a0NA ")).document["a"]["b"] is None
+    for invalid in ("１２", "1.1", 2**31, True):
+        err = project(row(invalid)).error
+        assert (err.code, err.path) == ("INVALID_INT32", ("a.b",))
+
+
+def test_insert_encoding_reuse_is_bounded_and_preserves_python_values():
+    from bson import BSON, Int64
+    from ingestion.targets.bson_values import EncodedResult, Projection
+
+    rules = dict(id_rule={"type": "string"}, fields=[field("array<int64>")], derived=[])
+    project = transform(rules["fields"], pg=False)
+    writer = Projection(rules, True, for_insert=True)
+    large = row(list(range(1024)))
+    prepared, size = writer.prepare(project(large), 65536)
+    assert isinstance(prepared, EncodedResult)
+    assert prepared.wire.raw == BSON.encode(prepared.document)
+    assert size == len(prepared.wire.raw)
+    assert type(prepared.document["items"][0]) is Int64
+    assert writer.prepare(project(large), size - 1)[0].error.code == "BSON_SIZE"
+    assert not isinstance(Projection(rules, True).prepare(project(large), size)[0], EncodedResult)
+    small = project(row([1]))
+    small.document["text"] = "a" * 8192
+    assert writer.prepare(small, 65536)[0] is small

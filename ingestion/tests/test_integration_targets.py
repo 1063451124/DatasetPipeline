@@ -968,3 +968,51 @@ def test_m03_control_postgres(target):
             ).fetchone()[0]
             == 1
         )
+
+
+@pytest.mark.parametrize(
+    "scenario, expected",
+    [
+        ("sparse", [["A"]]),
+        ("dense", [["A"], ["C", "D"]]),
+        ("indexed", [["A", "B", "C", "D"]]),
+        ("stop", [["A", "B", "C", "D"]]),
+    ],
+)
+def test_m02_suffix_lookup_commands(target, scenario, expected):
+    col = target.db.col
+    col.insert_one(dict(_id="A", key="A", v=1, run_id="prior"))
+    if scenario == "dense":
+        col.insert_one(dict(_id="C", key="C", v=3, run_id="prior"))
+    if scenario == "indexed":
+        col.create_index("v")
+    rows = [("A", 1), ("B", 2), ("C", 3), ("D", 4), ("A", 9), ("C", 3)]
+    draft = target.draft(rows)
+    draft.quarantine_write_errors = scenario != "stop"
+    target.prepare(draft)
+    commands = monitor(target.db)
+    r = direct(target)
+    assert "insert" in commands[0]
+    assert [doc["_id"] for doc in commands[0]["documents"]] == [k for k, _ in rows]
+    assert [cmd["filter"]["_id"]["$in"] for cmd in commands if "find" in cmd] == expected
+    assert stats(r) == ([6, 2, 3, 1] if scenario == "dense" else [6, 3, 2, 1])
+    assert [e["record_index"] for e in target.outcomes("rejected")] == [5]
+    skipped = [1, 3, 6] if scenario == "dense" else [1, 6]
+    assert [e["record_index"] for e in target.outcomes("skipped")] == skipped
+
+
+def test_m01_mixed_encoded_batch_across_packages(target):
+    large = json.dumps([0, 1] * 1024)
+    changed = json.dumps([1, 0] * 1024)
+    rows = [("A", large), ("B", "[1]"), ("A", large), ("A", changed), ("C", large)]
+    draft = target.draft(rows, columns=("key", "flags"), types=("string", "array<boolean>"))
+    target.prepare(draft, package_rows=2)
+    r = direct(target)
+    assert stats(r) == [5, 3, 1, 1]
+    assert [x["record_index"] for x in target.outcomes("skipped")] == [3]
+    assert [(x["record_index"], x["stage"]) for x in target.outcomes("rejected")] == [(4, "conflict")]
+    assert target.db.col.find_one({"_id": "B"})["flags"] == [True]
+    for key in ("A", "C"):
+        flags = target.db.col.find_one({"_id": key})["flags"]
+        assert flags == [False, True] * 1024
+        assert all(type(flag) is bool for flag in flags)

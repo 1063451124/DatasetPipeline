@@ -1,5 +1,7 @@
 """Physical BSON projection and comparison; no database access."""
 
+from dataclasses import dataclass
+
 from ..models import FieldError, Result
 from ..nested import member_tree, RULE
 
@@ -62,11 +64,20 @@ def _depth(value, level, modern, kind=None):
                 _depth(v, level + 1, modern, inner)
 
 
+@dataclass(frozen=True, kw_only=True)
+class EncodedResult(Result):
+    """Keep approved Python values available for conflict checks and evidence."""
+
+    wire: object
+
+
 class Projection:
-    def __init__(self, rules, modern):
+    def __init__(self, rules, modern, *, for_insert=False):
         from bson import BSON, Int64
+        from bson.raw_bson import RawBSONDocument
 
         self.encode = BSON.encode
+        self.raw_document = RawBSONDocument
         self.long = Int64
         self.modern = modern
         self.integer = rules["id_rule"]["type"] == "integer"
@@ -74,6 +85,13 @@ class Projection:
         for rule in rules["fields"] + rules["derived"]:
             if rule.get("write", True):
                 self.paths[tuple(rule["path"])] = rule
+        # Reuse the size check's bytes only for expensive containers. Small
+        # documents cost less to re-encode than to wrap and retain.
+        self.array_keys = tuple(
+            path[0] for path, rule in self.paths.items()
+            if for_insert and len(path) == 1 and rule["type"].startswith("array<")
+            and rule.get("storage") != "item_json_text"
+        )
         self.casts = [
             (p, r["type"], member_tree(r.get("members", ())))
             for p, r in self.paths.items()
@@ -135,9 +153,15 @@ class Projection:
                 value = doc.get(key)
                 if isinstance(value, (dict, list)):
                     _depth(value, 2, self.modern, kind)
-            size = len(self.encode(doc))
+            encoded = self.encode(doc)
+            size = len(encoded)
             if size > limit:
                 raise FieldError("BSON_SIZE", ())
+            if size >= 4096 and self.array_keys and any(
+                isinstance(doc.get(k), list) and len(doc[k]) >= 512 for k in self.array_keys
+            ):
+                result = EncodedResult(result.source, doc, key_preview=result.key_preview,
+                                       wire=self.raw_document(encoded))
             return result, size
         except FieldError as error:
             return Result(result.source, doc, error), 0

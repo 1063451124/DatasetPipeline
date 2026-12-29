@@ -6,6 +6,7 @@ import time
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import local
 from uuid import uuid4
 
 from .models import Page, Plan, RunSummary, Status, Target, canonical, digest, sanitize_text
@@ -112,6 +113,7 @@ class MetadataStore:
 
         self.pg = control.mode == "postgres"
         self.control = control
+        self._worker = local()
         if not self.pg:
             Path(control.value).parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -153,6 +155,48 @@ class MetadataStore:
             raise RuntimeError(f"Catalog {method} failed ({type(exc).__name__})") from None
 
     @contextmanager
+    def worker_scope(self):
+        """Reuse only an empty DuckDB host on the executing thread."""
+        if self.pg or getattr(self._worker, "active", False):
+            yield
+            return
+        self._worker.active = True
+        self._worker.host = None
+        try:
+            yield
+        finally:
+            self._worker.active = False
+            self._close_host()
+
+    def _close_host(self):
+        host = self._worker.host
+        self._worker.host = None
+        if host is not None:
+            host.close()
+
+    @contextmanager
+    def _memory_session(self):
+        import duckdb
+
+        # Small metadata statements do not benefit from a thread pool.
+        if not getattr(self._worker, "active", False):
+            with duckdb.connect(":memory:", config={"threads": 1}) as con:
+                yield con
+            return
+
+        if self._worker.host is None:
+            self._worker.host = duckdb.connect(":memory:", config={"threads": 1})
+        try:
+            with self._worker.host.cursor() as con:
+                yield con
+                con.execute("USE memory")
+                con.execute("DETACH catalog_db")
+        except BaseException:
+            # Never keep an attachment or failed transaction past the file lock.
+            self._close_host()
+            raise
+
+    @contextmanager
     def _session(self, write=False):
         if self.pg:
             import psycopg
@@ -179,7 +223,7 @@ class MetadataStore:
 
         path = self.control.value.replace("'", "''")
         mode = "" if write else " (READ_ONLY)"
-        with self._lock(), duckdb.connect(":memory:") as con:
+        with self._lock(), self._memory_session() as con:
             for attempt in range(10):
                 try:
                     con.execute(f"ATTACH '{path}' AS catalog_db{mode}")

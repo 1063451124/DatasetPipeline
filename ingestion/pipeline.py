@@ -314,6 +314,10 @@ class Pipeline:
         c.save(new, "retry" if new.status == Status.RETRY_WAIT else "stopped")
 
     def execute(self, request):
+        with self.c.store.worker_scope():
+            self._execute(request)
+
+    def _execute(self, request):
         c = self.c
         c.claim(request, uuid4().hex)
         while c.state.status in ACTIVE:

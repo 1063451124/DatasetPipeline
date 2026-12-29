@@ -24,8 +24,10 @@ def generated_key(run_id, pos):
 
 
 def _integer(value, lower, upper):
-    if isinstance(value, str) and INTEGER.fullmatch(value.strip()):
-        value = int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if (text.isascii() and text.isdecimal()) or INTEGER.fullmatch(text):
+            value = int(text)
     if type(value) is not int or not lower <= value < upper:
         raise ValueError("Integer range")
     return value
@@ -142,6 +144,7 @@ def _projection(rule, pg):
     path = tuple(rule["path"])
     source = None if "function" in rule or "molecule" in rule else rule["source"]
     kind = rule["type"]
+    scalar_error = None
     if kind in ("array", "object", "map", "json") or kind.startswith("array<"):
         members = member_tree(rule.get("members", ()))
         element = None
@@ -168,17 +171,12 @@ def _projection(rule, pg):
         def convert(value):
             return scalar(value, rule, path, pg)
     else:
-        coerce = _primitive(kind, pg, rule.get("truncate_places"))
-        if coerce is None:
+        convert = _primitive(kind, pg, rule.get("truncate_places"))
+        if convert is None:
             raise ValueError(f"Unsupported scalar type: {kind}")
+        scalar_error = "INVALID_" + kind.upper()
 
-        def convert(value):
-            try:
-                return coerce(value)
-            except (ValueError, InvalidOperation, OverflowError) as exc:
-                raise FieldError("INVALID_" + kind.upper(), path) from exc
-
-    return rule, path, source, convert
+    return source, path, path[:-1], rule, convert, scalar_error
 
 
 def _molecule(text, path):
@@ -258,19 +256,25 @@ class Transform:
             if row.error:
                 raise FieldError(row.error, ())
             doc = {"_id": self._key(row, resolve, trace), "run_id": self.run_id}
-            for rule, path, source, convert in self.fields:
-                raw = row.values[source] if source is not None else resolve(rule, path)
-                value = self._null(raw)
+            values = row.values
+            for source, path, parents, rule, convert, scalar_error in self.fields:
+                value = values[source] if source is not None else resolve(rule, path)
+                value = self._null(value)
                 if value is None:
                     if not rule["nullable"]:
                         raise FieldError("NULL", path)
-                else:
+                elif scalar_error is None:
                     value = convert(value)
-                if len(path) == 1:
+                else:
+                    try:
+                        value = convert(value)
+                    except (ValueError, InvalidOperation, OverflowError) as exc:
+                        raise FieldError(scalar_error, path) from exc
+                if not parents:
                     doc[path[0]] = value
                     continue
                 target = doc
-                for key in path[:-1]:
+                for key in parents:
                     target = target.setdefault(key, {})
                 target[path[-1]] = value
             return Result(row, doc, key_preview=self._key_preview(trace))
