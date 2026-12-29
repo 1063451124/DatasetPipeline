@@ -2,8 +2,9 @@
 
 import math
 import re
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, getcontext
+from decimal import Context, Decimal, Inexact, InvalidOperation, ROUND_DOWN, Rounded, getcontext
 from functools import lru_cache
+from threading import local
 from uuid import UUID, uuid5
 
 from .models import FieldError, KeyPreview, Result, canonical, digest
@@ -30,6 +31,31 @@ def _integer(value, lower, upper):
     return value
 
 
+class _Truncation(local):
+    """Keep quantize flags private to the worker thread, outside the shared converter cache."""
+
+    def __init__(self):
+        self.context = Context(prec=320, rounding=ROUND_DOWN, Emin=-999999, Emax=999999, clamp=0, traps=[])
+
+
+_TRUNCATION = _Truncation()
+
+
+def _quantize(number, quantum):
+    # A finite input with adjusted exponent <= 308 and 0..8 places needs
+    # at most 317 digits. Only rounding/inexact traps can fire in this range.
+    active = getcontext()
+    if (
+        active.Emin <= -8 and active.Emax >= 308 and not active.clamp
+        and not active.traps[Inexact] and not active.traps[Rounded]
+    ):
+        return _TRUNCATION.context.quantize(number, quantum)
+    ctx = active.copy()
+    ctx.prec = 320
+    ctx.rounding = ROUND_DOWN
+    return ctx.quantize(number, quantum)
+
+
 def _number(value, quantum):
     if type(value) is float and quantum is None:
         if not math.isfinite(value):
@@ -45,21 +71,22 @@ def _number(value, quantum):
     if not number.is_finite() or number.adjusted() > 308:
         raise ValueError("Overflow")
     if quantum is not None:
-        ctx = getcontext().copy()
-        ctx.prec = 320
-        ctx.rounding = ROUND_DOWN
-        number = ctx.quantize(number, quantum)
+        number = _quantize(number, quantum)
     result = float(number)
     if not math.isfinite(result) or (not result and number):
         raise ValueError("Unrepresentable float")
     return 0.0 if result == 0 else result
 
 
+_FLAG_VALUES = {0: False, 1: True, None: None}
+_FLAG_TYPES = frozenset((bool, int, type(None)))
+
+
 def _boolean(value):
     if type(value) is bool:
         return value
-    if type(value) is int and value in (0, 1):
-        return bool(value)
+    if type(value) is int and value in _FLAG_VALUES:
+        return _FLAG_VALUES[value]
     if type(value) is str:
         token = value.strip().lower()
         if token in ("0", "1", "true", "false"):
@@ -132,6 +159,14 @@ def _projection(rule, pg):
             return scalar(value, spec, where, pg)
 
         def convert(value):
+            if element is _boolean and type(value) is list:
+                # Python hashes 1.0 and Decimal(1) like 1. Check types before
+                # bulk lookup, and keep the original list for other projections.
+                try:
+                    if set(map(type, value)) <= _FLAG_TYPES:
+                        return list(map(_FLAG_VALUES.__getitem__, value))
+                except (KeyError, TypeError):
+                    pass  # The normal walker locates the offending index.
             # CSV and text storage pass strings; parse them on the general
             # path directly instead of failing the compiled tree per row.
             if fast is not None and type(value) is not str:

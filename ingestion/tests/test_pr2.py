@@ -1490,3 +1490,65 @@ def test_compiled_nested_matches_general_walker_temporal(pg, rule_kwargs, values
                 actual = ("error", exc.code, exc.path)
         assert actual == expected
         assert expected == expected_or_error
+
+
+@pytest.mark.parametrize("pg", [False, True])
+def test_flag_projection_preserves_shared_input_and_member_rules(pg):
+    original = [1, None, 0, 1] * 512
+    convert = transform([
+        field("array<boolean>"),
+        field("array<int32>", path=["raw"]),
+    ], pg=pg)
+    result = convert(row(original))
+    assert result.document["items"] is not original
+    assert all(a is b for a, b in zip(result.document["items"], [True, None, False, True] * 512, strict=True))
+    assert result.source.values["v"] is original
+    assert all(type(x) is int for x in original if x is not None)
+    assert all(type(x) is int for x in result.document["raw"] if x is not None)
+
+    strict = transform([field("array<boolean>", members=[{"path": "$/[]", "nullable": False}])], pg=pg)
+    error = strict(row(original)).error
+    assert (error.code, error.path) == ("NULL", ("items", 1))
+
+
+@pytest.mark.parametrize("invalid", [2, -1, 0.0, 1.0, Decimal("0"), Decimal("1"), {}])
+def test_flag_projection_keeps_exact_invalid_index(invalid):
+    convert = transform([field("array<boolean>")])
+    result = convert(row([True, 0, None, invalid, 1]))
+    assert (result.error.code, result.error.path) == ("INVALID_BOOLEAN", ("items", 3))
+    assert convert(row([0, "true", None, False])).document["items"] == [False, True, None, False]
+
+
+@pytest.mark.parametrize("places", range(9))
+def test_truncation_matches_private_decimal_copy(places):
+    from decimal import ROUND_DOWN, localcontext
+
+    convert = transform([field("float64", truncate_places=places)])
+    quantum = Decimal((0, (1,), -places))
+    with localcontext() as active:
+        active.prec = 3
+        active.clear_flags()
+        reference = active.copy()
+        reference.prec = 320
+        reference.rounding = ROUND_DOWN
+        for value in (-0.0, -0.001, 1.005, "-1.239999999", 1e308, 5e-324, Decimal("9.999999999999999999")):
+            expected = float(reference.quantize(Decimal(str(value)), quantum))
+            actual = convert(row(value)).document["items"]
+            assert actual.hex() == (expected or 0.0).hex()
+        assert not any(active.flags.values())
+
+
+def test_truncation_respects_live_context_after_binding():
+    from decimal import Inexact, Rounded, localcontext
+
+    convert = transform([field("float64", truncate_places=2)])
+    assert convert(row(-1.239)).document["items"] == -1.23
+    for signal in (Rounded, Inexact):
+        with localcontext() as active:
+            active.traps[signal] = True
+            with pytest.raises(signal):
+                convert(row(-1.239))
+    with localcontext() as active:
+        active.Emax = 2
+        assert convert(row(1000)).error.code == "INVALID_FLOAT64"
+    assert convert(row(1000)).document["items"] == 1000.0
