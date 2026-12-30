@@ -1,5 +1,7 @@
 """Physical BSON projection and comparison; no database access."""
 
+from dataclasses import dataclass
+
 from ..models import FieldError, Result
 from ..nested import member_tree, RULE
 
@@ -62,11 +64,22 @@ def _depth(value, level, modern, kind=None):
                 _depth(v, level + 1, modern, inner)
 
 
+@dataclass(frozen=True, kw_only=True)
+class EncodedResult(Result):
+    """Keep approved Python values available for conflict checks and evidence."""
+
+    wire: object
+
+
 class Projection:
-    def __init__(self, rules, modern):
+    def __init__(self, rules, modern, *, for_insert=False):
         from bson import BSON, Int64
+        from bson.codec_options import CodecOptions
+        from bson.raw_bson import RawBSONDocument
 
         self.encode = BSON.encode
+        self.raw_document = RawBSONDocument
+        self.raw_options = CodecOptions(document_class=RawBSONDocument, tz_aware=True)
         self.long = Int64
         self.modern = modern
         self.integer = rules["id_rule"]["type"] == "integer"
@@ -74,6 +87,16 @@ class Projection:
         for rule in rules["fields"] + rules["derived"]:
             if rule.get("write", True):
                 self.paths[tuple(rule["path"])] = rule
+        # Reuse the size check's bytes only for expensive containers. Small
+        # documents cost less to re-encode than to wrap and retain.
+        self.wire_paths = []
+        if for_insert:
+            for path, rule in self.paths.items():
+                kind = rule["type"]
+                if _scalar_kind(kind) or rule.get("storage") == "item_json_text":
+                    continue
+                scalar_list = kind.startswith("array<") and _scalar_kind(kind[6:-1])
+                self.wire_paths.append((path, 512 if scalar_list else 64))
         self.casts = [
             (p, r["type"], member_tree(r.get("members", ())))
             for p, r in self.paths.items()
@@ -117,6 +140,15 @@ class Projection:
                 containers[key] = kind
         self.containers = tuple(containers.items())
 
+    def _reuse_encoding(self, doc):
+        # Inspect only configured containers. A large unrelated text field must
+        # not cause a second, retained representation of a tiny array.
+        for path, threshold in self.wire_paths:
+            value = get(doc, path)
+            if isinstance(value, (list, dict)) and len(value) >= threshold:
+                return True
+        return False
+
     def prepare(self, result, limit):
         from bson.errors import BSONError
 
@@ -135,14 +167,21 @@ class Projection:
                 value = doc.get(key)
                 if isinstance(value, (dict, list)):
                     _depth(value, 2, self.modern, kind)
-            size = len(self.encode(doc))
+            encoded = self.encode(doc)
+            size = len(encoded)
             if size > limit:
                 raise FieldError("BSON_SIZE", ())
+            if size >= 4096 and self.wire_paths and self._reuse_encoding(doc):
+                result = EncodedResult(
+                    result.source, doc, key_preview=result.key_preview,
+                    wire=self.raw_document(encoded, self.raw_options),
+                )
             return result, size
         except FieldError as error:
-            return Result(result.source, doc, error), 0
+            return Result(result.source, doc, error, key_preview=result.key_preview), 0
         except (BSONError, OverflowError, UnicodeError, RecursionError):
-            return Result(result.source, doc, FieldError("BSON_ENCODING", ())), 0
+            error = FieldError("BSON_ENCODING", ())
+            return Result(result.source, doc, error, key_preview=result.key_preview), 0
 
     def differences(self, doc, actual):
         return [path for path in self.paths if not equal(get(doc, path), get(actual, path))]

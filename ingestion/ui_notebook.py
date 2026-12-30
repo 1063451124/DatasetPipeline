@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 from weakref import WeakKeyDictionary, ref
 
-from .models import Connection, SourcePos, Status, Target, sanitize_text
+from .models import BULK_PACKAGE_ROWS, DEFAULT_PACKAGE_ROWS, Connection, SourcePos, Status, Target, sanitize_text
 from .review import PathConflictError, format_path_conflict
 from .ui_fields import FieldGrid
 from .ui_rules import RuleControls
@@ -193,6 +193,11 @@ class _Panel:
         )
         self.clear = button("清空勾选", lambda _: setattr(self.selection, "value", ()))
         self.infer_nulls = button("按探查设置可空", self._infer_nulls)
+        self.package_rows = w.Dropdown(
+            description="新运行结算",
+            options=[("标准 · 4,096 行", DEFAULT_PACKAGE_ROWS), ("全量 · 16,384 行", BULK_PACKAGE_ROWS)],
+            style={"description_width": "initial"},
+        )
         self.all_records = w.Checkbox(description="读完剩余数据", indent=False)
         self._listen(self.all_records, lambda e: setattr(self.max_records, "disabled", e.new))
         self.recent = w.Dropdown(description="已有运行", layout=w.Layout(width="85%"))
@@ -294,7 +299,13 @@ class _Panel:
                 self.status,
                 self.output,
                 w.HTML("<h3>4 · 运行与续跑</h3>"),
-                line([self.create, self.run_id, self.reopen, self.attach]),
+                line([self.package_rows, self.create]),
+                w.HTML(
+                    "大包减少台账提交，增加内存、暂停等待和故障重核范围。"
+                    "MongoDB 每次最多发送 4,096 行，PostgreSQL 每个结算包一个事务。"
+                    "仅创建时生效，续跑沿用原配置。"
+                ),
+                line([self.run_id, self.reopen, self.attach]),
                 fold("打开已有运行或派生新草案", self.recent, line([self.history, self.clone])),
                 line([self.max_records, self.all_records, self.start, self.pause, self.read_target]),
                 self.run_status,
@@ -861,6 +872,10 @@ class _Panel:
         if not self.plan or b.disabled:
             return
         opts = {"max_rejected": int(self.reject_limit.value)} if self.reject_limit.value else {}
+        if self.package_rows.value != DEFAULT_PACKAGE_ROWS:
+            opts["package_rows"] = self.package_rows.value
+            if self.plan.payload["target_identity"]["backend"] == "mongodb":
+                opts["mongo_write_rows"] = DEFAULT_PACKAGE_ROWS
         run = self.service.create_run(self.plan.plan_id, request_id=self.create_id, options=opts)
         self.run_id.value = run.run_id
         self.status.value = "prepared · 尚未启动"

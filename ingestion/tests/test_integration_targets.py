@@ -968,3 +968,262 @@ def test_m03_control_postgres(target):
             ).fetchone()[0]
             == 1
         )
+
+
+@pytest.mark.parametrize(
+    "scenario, expected",
+    [
+        ("sparse", [["A"]]),
+        ("dense", [["A"], ["C", "D"]]),
+        ("first", [["A", "B", "C", "D"]]),
+        ("first_dense", [["A", "B", "C", "D"]]),
+        ("indexed", [["A", "B", "C", "D"]]),
+        ("stop", [["A", "B", "C", "D"]]),
+    ],
+)
+def test_m02_suffix_lookup_commands(target, scenario, expected):
+    col = target.db.col
+    col.insert_one(dict(_id="A", key="A", v=1, run_id="prior"))
+    dense = scenario in ("dense", "first_dense")
+    if dense:
+        col.insert_one(dict(_id="C", key="C", v=3, run_id="prior"))
+    if scenario == "indexed":
+        col.create_index("v")
+    rows = [("A", 1), ("B", 2), ("C", 3), ("D", 4), ("A", 9), ("C", 3)]
+    if scenario in ("sparse", "dense"):
+        rows[0], rows[1] = rows[1], rows[0]  # first physical send makes progress
+    draft = target.draft(rows)
+    draft.quarantine_write_errors = scenario != "stop"
+    target.prepare(draft)
+    commands = monitor(target.db)
+    r = direct(target)
+    assert "insert" in commands[0]
+    assert [doc["_id"] for doc in commands[0]["documents"]] == [k for k, _ in rows]
+    assert [cmd["filter"]["_id"]["$in"] for cmd in commands if "find" in cmd] == expected
+    assert stats(r) == ([6, 2, 3, 1] if dense else [6, 3, 2, 1])
+    assert [e["record_index"] for e in target.outcomes("rejected")] == [5]
+    first = 2 if scenario in ("sparse", "dense") else 1
+    skipped = [first, 3, 6] if dense else [first, 6]
+    assert [e["record_index"] for e in target.outcomes("skipped")] == skipped
+
+
+def test_m01_mixed_encoded_batch_across_packages(target):
+    large = json.dumps([0, 1] * 1024)
+    changed = json.dumps([1, 0] * 1024)
+    rows = [("A", large), ("B", "[1]"), ("A", large), ("A", changed), ("C", large)]
+    draft = target.draft(rows, columns=("key", "flags"), types=("string", "array<boolean>"))
+    target.prepare(draft, package_rows=2)
+    r = direct(target)
+    assert stats(r) == [5, 3, 1, 1]
+    assert [x["record_index"] for x in target.outcomes("skipped")] == [3]
+    assert [(x["record_index"], x["stage"]) for x in target.outcomes("rejected")] == [(4, "conflict")]
+    assert target.db.col.find_one({"_id": "B"})["flags"] == [True]
+    for key in ("A", "C"):
+        flags = target.db.col.find_one({"_id": key})["flags"]
+        assert flags == [False, True] * 1024
+        assert all(type(flag) is bool for flag in flags)
+
+
+def test_mongo_transport_is_independent_of_window(target, monkeypatch):
+    import ingestion.windows as windows
+
+    monkeypatch.setattr(windows, "READ_CHUNK_ROWS", 3)
+    target.prepare(target.draft([(str(i), i) for i in range(19)]), package_rows=8, mongo_write_rows=2)
+    commands = monitor(target.db)
+    events = []
+    original = target.svc._store.update_run
+
+    def trace(*args, **changes):
+        stats = changes.get("stats_and_error_json", {})
+        if stats.get("phase") in {"write", "settled"}:
+            events.append((stats["phase"], stats["read"], (changes["pending_json"] or {}).get("rows")))
+        return original(*args, **changes)
+
+    monkeypatch.setattr(target.svc._store, "update_run", trace)
+    assert stats(direct(target)) == [19, 19, 0, 0]
+    assert events == [
+        ("write", 0, 8), ("settled", 8, None),
+        ("write", 8, 8), ("settled", 16, None),
+        ("write", 16, 3), ("settled", 19, None),
+    ]
+    assert [len(e["documents"]) for e in commands if "insert" in e] == [2] * 9 + [1]
+    assert not any("find" in e for e in commands)
+
+
+def test_mongo_second_send_lost_reply_keeps_confirmed_prefix(target, monkeypatch):
+    from ingestion.targets.mongo_write import OrderedWriter
+
+    target.prepare(target.draft([(str(i), i) for i in range(6)]), package_rows=6, mongo_write_rows=2)
+    commands = monitor(target.db)
+    send = OrderedWriter._insert
+
+    def arm_after_first(writer, docs):
+        reply = send(writer, docs)
+        if len(commands) == 1:
+            # A skip-only failpoint would also fail every later insert.
+            target.db.failpoint(
+                {"times": 1}, failCommands=["insert"],
+                writeConcernError={"code": 64, "errmsg": "test lost acknowledgement"},
+            )
+        return reply
+
+    monkeypatch.setattr(OrderedWriter, "_insert", arm_after_first)
+    try:
+        result = direct(target)
+    finally:
+        target.db.failpoint("off")
+    assert stats(result) == [6, 4, 2, 0]
+    assert [d["_id"] for e in commands if "insert" in e for d in e["documents"]] == list("012345")
+    assert [(x["record_index"], x["reason_code"]) for x in target.outcomes("skipped")] == [
+        (3, "RECOVERED_EQUAL"), (4, "RECOVERED_EQUAL")
+    ]
+    assert len(target.db.documents()) == 6
+
+
+def test_mongo_duplicate_in_later_send_and_across_windows(target):
+    target.prepare(target.draft([
+        ("A", 1), ("B", 2), ("C", 3), ("A", 1), ("D", 4), ("D", 9),
+        ("B", 9), ("C", 3), ("E", 5),
+    ]), package_rows=6, mongo_write_rows=2)
+    assert stats(direct(target)) == [9, 5, 2, 2]
+    assert [d["record_index"] for d in target.outcomes("skipped")] == [4, 8]
+    assert [d["record_index"] for d in target.outcomes("rejected")] == [6, 7]
+    assert [d["v"] for d in target.db.documents()] == [1, 2, 3, 4, 5]
+
+
+def test_i_commit_failure_preserves_replay_boundary(target, monkeypatch):
+    target.prepare(target.draft([("A", 1), ("B", 2), ("C", 3)]), package_rows=2)
+    original = target.svc._store.update_run
+
+    def fail_before_commit(*args, **changes):
+        if changes.get("stats_and_error_json", {}).get("phase") == "settled":
+            raise RuntimeError("interrupted before CAS")
+        return original(*args, **changes)
+
+    with monkeypatch.context() as m:
+        m.setattr(target.svc._store, "update_run", fail_before_commit)
+        result = direct(target)
+    assert result.status == "failed" and result.read == 0
+    record = target.svc._store.load_run(target.rid)
+    assert record["pending"]["rows"] == 2
+    assert record["cursor"]["record_index"] == 1
+    assert not record["stats"].get("examples")
+    assert stats(direct(target)) == [3, 1, 2, 0]
+    assert [d["v"] for d in target.db.documents()] == [1, 2, 3]
+
+
+def test_i_window_byte_cut_and_quota(target):
+    rows = [(str(i) + "x" * 200, i) for i in range(7)]
+    target.prepare(target.draft(rows), package_rows=5, max_bytes=800, max_document_bytes=800)
+    assert stats(target.execute(5, status="paused")) == [5, 5, 0, 0]
+    assert stats(target.execute()) == [7, 7, 0, 0]
+    assert [d["v"] for d in target.db.documents()] == list(range(7))
+
+
+def test_i_window_options(target):
+    target.prepare(target.draft([("A", 1)]))
+    for n in (0, True, -1, 3, 1.2):
+        with pytest.raises(ValueError):
+            target.svc.create_run(target.plan.plan_id, request_id=uuid4().hex,
+                                  options={"package_rows": 2, "mongo_write_rows": n})
+    if isinstance(target.db, PostgresCase):
+        with pytest.raises(ValueError, match="MongoDB"):
+            target.svc.create_run(target.plan.plan_id, request_id=uuid4().hex, options={"mongo_write_rows": 2})
+
+
+def test_mongo_process_exit_between_sends(target):
+    """Hard exit after the first acknowledged write, before its reply can be logged."""
+    target.prepare(target.draft([(str(i), i) for i in range(8)]), package_rows=6, mongo_write_rows=2)
+    request = uuid4().hex
+    child = r"""
+import json, os, sys
+from pathlib import Path
+from ingestion import Connection, Control, IngestionService, Target
+from ingestion.dispatch import run_lock
+from ingestion.pipeline import Pipeline
+from ingestion.run_control import RunControl
+from ingestion.targets.mongo_write import OrderedWriter
+
+root, rid, request, uri = json.load(sys.stdin)
+root = Path(root)
+svc = IngestionService(control=Control.local(root / "metadata.duckdb"), work_root=root)
+send = OrderedWriter._insert
+def terminate(writer, documents):
+    assert send(writer, documents)[0] == 2
+    os._exit(79)
+OrderedWriter._insert = terminate
+with run_lock(root, rid):
+    c = RunControl(svc._store, rid)
+    c.register(request, c.state.revision, 7)
+    c.reload()
+    target = Target.from_identity(svc.get_plan(c.plan_id).payload["target_identity"])
+    Pipeline(c, root, svc._adapter(target), Connection.direct(uri)).execute(request)
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", child], cwd=Path(__file__).resolve().parents[2],
+        input=json.dumps([str(target.root), target.rid, request, target.conn.value]),
+        text=True, timeout=45,
+    )
+    assert process.returncode == 79
+    rec = target.svc._store.load_run(target.rid)
+    assert rec["pending"]["rows"] == 6 and rec["cursor"]["settled"] == 0
+    assert len(target.db.documents()) == 2
+    r = target.svc.start_run(target.rid, connection=target.conn, request_id=request,
+                             expected_revision=0, max_records=7)
+    deadline = time.monotonic() + 30
+    while r.status == "running":
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+        r = target.svc.get_run(target.rid)
+    assert stats(r) == [7, 5, 2, 0] and r.status == "paused"
+    assert target.svc._store.load_run(target.rid)["pending"] is None
+    target.r = r
+    assert stats(target.execute()) == [8, 6, 2, 0]
+    assert [d["v"] for d in target.db.documents()] == list(range(8))
+
+
+@pytest.mark.parametrize("check", [False, True])
+@pytest.mark.parametrize("prefix", [0, 3])
+def test_mongo_replay_never_resends_a_dense_suffix(target, prefix, check):
+    rows = [(str(i), i) for i in range(prefix + 7)]
+    target.db.col.insert_many([
+        dict(_id=k, key=k, v=v, run_id="prior") for k, v in rows[prefix:]
+    ])
+    draft = target.draft(rows)
+    draft.check_conflicts = check
+    target.prepare(draft, package_rows=len(rows), mongo_write_rows=3)
+    commands = monitor(target.db)
+    result = direct(target)
+    sends = [[doc["_id"] for doc in cmd["documents"]] for cmd in commands if "insert" in cmd]
+    assert sends == [[k for k, _ in rows[i:i + 3]] for i in range(0, prefix + 1, 3)]
+    queries = [cmd for cmd in commands if "find" in cmd]
+    assert len(queries) == 1
+    assert queries[0]["filter"] == {"_id": {"$in": [k for k, _ in rows[prefix:]]}}
+    if not check:
+        assert queries[0]["projection"] == {"_id": 1}
+    assert stats(result) == [len(rows), prefix, 7, 0]
+    code = "DUPLICATE_EQUAL" if check else "DUPLICATE_UNCHECKED"
+    assert [(x["record_index"], x["reason_code"]) for x in target.outcomes("skipped")] == [
+        (i + 1, code) for i in range(prefix, len(rows))
+    ]
+
+
+def test_mongo_struct_wire_preserves_utc_and_conflicts(target):
+    from datetime import datetime, timezone
+
+    items = [{"i": i, "metadata": {"note": None, "label": "x" * 40}} for i in range(128)]
+    stamp = "2026-01-01T04:05:06.007Z"
+    values = [items, items, list(reversed(items))]
+    draft = target.draft(
+        [("A", json.dumps(v), stamp) for v in values],
+        columns=["key", "v", "ts"], types=["string", "array<object>", "datetime"],
+    )
+    draft.fields[1]["path"] = ["fold", "items"]
+    target.prepare(draft, package_rows=2)
+    commands = monitor(target.db)
+    assert stats(direct(target)) == [3, 1, 1, 1]
+    expected = datetime(2026, 1, 1, 4, 5, 6, 7000, tzinfo=timezone.utc)
+    assert commands[0]["documents"][0]["ts"] == expected
+    doc = target.db.col.find_one({"_id": "A"})
+    assert doc["ts"] == expected and doc["fold"]["items"] == items
+    assert target.outcomes("rejected")[0]["record_index"] == 3

@@ -1,8 +1,10 @@
 """Ordered writes. Positions are always indices into the original pending package."""
 
 import json
+from typing import NamedTuple
 
 from ..models import Outcome, sanitize_text
+from .bson_values import EncodedResult
 
 ROW_ERRORS = {22, 52, 53, 55, 56, 57, 121, 171, 201, 357, 378, 10334, 11000, 16755}
 
@@ -25,16 +27,29 @@ def _validation_detail(err):
     return sanitize_text(text, max_len=512)
 
 
+class SendFailure(NamedTuple):
+    position: int  # index in the ordered todo list across all sends
+    inserted_in_send: int
+    reason: str
+    detail: str
+
+
 class OrderedWriter:
-    def __init__(self, col, projection, policies, hello, options):
+    def __init__(self, col, projection, policies, hello, options, *, plain=False):
         self.col = col
         self.projection = projection
         self.compare = policies["check_conflicts"]
         self.quarantine = policies["quarantine_write_errors"]
+        self.sparse_lookup = plain and self.quarantine
         # Mongo accepts one insert_many up to maxWriteBatchSize docs and
         # maxMessageSizeBytes (16 MiB on 3.6+) per message; leave 16 KiB for
         # command overhead. Prefer the server's limits over tiny client defaults.
-        self.max_rows = min(options["package_rows"], hello["maxWriteBatchSize"])
+        # A transport limit is not a settlement barrier. Runs without the
+        # separate limit retain their original admission and replay boundaries.
+        self.max_rows = options["package_rows"]
+        self.send_rows = min(options.get("mongo_write_rows", self.max_rows), hello["maxWriteBatchSize"])
+        if "mongo_write_rows" not in options:
+            self.max_rows = self.send_rows
         self.max_bytes = min(options["max_bytes"], hello["maxMessageSizeBytes"] - 16384)
         self.document_limit = options["max_document_bytes"]
 
@@ -110,17 +125,35 @@ class OrderedWriter:
                 raise ConnectionError("UNCERTAIN") from None
             raise
 
-    def _group(self, rows, indices, done, *, trigger=None):
+    def _group(self, rows, indices):
         groups = {}
         for i in indices:
             groups.setdefault(rows[i].document["_id"], []).append(i)
-        found = self.lookup(groups, values=self.compare)
-        if trigger is not None and trigger not in found:
+        return groups
+
+    def _resolve_duplicates(self, rows, groups, done, trigger, *, scan_suffix):
+        keys = groups if scan_suffix else (trigger,)
+        found = self.lookup(keys, values=self.compare)
+        if trigger not in found:
             raise ConnectionError("UNCERTAIN")
         for key, actual in found.items():
             for i in groups.pop(key):
                 done[i] = self._duplicate(rows[i], actual, False)
-        return groups
+
+    def _send(self, rows, todo, done, groups) -> SendFailure | None:
+        """Record confirmed positions and distinguish local from cumulative progress."""
+        for offset in range(0, len(todo), self.send_rows):
+            indices = todo[offset : offset + self.send_rows]
+            docs = [rows[i].wire if isinstance(rows[i], EncodedResult) else rows[i].document for i in indices]
+            count, reason, detail = self._insert(docs)
+            for i in indices[:count]:
+                done[i] = Outcome(rows[i], "inserted")
+                if groups is not None:
+                    for j in groups.pop(rows[i].document["_id"])[1:]:
+                        done[j] = self._duplicate(rows[j], rows[i].document, False)
+            if reason is not None:
+                return SendFailure(offset + count, count, reason, detail)
+        return None
 
     def write_batch(self, rows, done, *, recover=False):
         """Fill confirmed slots in place. Unresolved slots survive a lost reply."""
@@ -133,27 +166,24 @@ class OrderedWriter:
                     done[i] = self._duplicate(rows[i], doc, True)
             todo = [i for i in todo if i not in done]
         groups = None
+        suffix_checked = False
         while todo:
-            docs = [rows[i].document for i in todo]
-            count, reason, detail = self._insert(docs)
-            for i in todo[:count]:
-                done[i] = Outcome(rows[i], "inserted")
-                if groups is not None:
-                    for j in groups.pop(rows[i].document["_id"])[1:]:
-                        done[j] = self._duplicate(rows[j], rows[i].document, False)
-            if reason is None:
+            failure = self._send(rows, todo, done, groups)
+            if failure is None:
                 break
+            count, inserted_in_send, reason, detail = failure
             failed = todo[count]
             key = rows[failed].document["_id"]
             if reason == "duplicate":
+                # A collision at the start of any physical send can be a replay.
+                # Only speculate on a sparse collision after progress in that send.
                 if groups is None:
-                    groups = self._group(rows, todo[count:], done, trigger=key)
+                    groups = self._group(rows, todo[count:])
+                    scan = inserted_in_send == 0 or recover or not self.sparse_lookup
                 else:
-                    found = self.lookup([key], values=self.compare)
-                    if key not in found:
-                        raise ConnectionError("UNCERTAIN")
-                    for i in groups.pop(key):
-                        done[i] = self._duplicate(rows[i], found[key], False)
+                    scan = not suffix_checked
+                self._resolve_duplicates(rows, groups, done, key, scan_suffix=scan)
+                suffix_checked = suffix_checked or scan
             elif not self.quarantine:
                 return failed, reason
             else:

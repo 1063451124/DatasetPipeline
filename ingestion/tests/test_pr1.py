@@ -756,3 +756,30 @@ def test_offset_timestamp_requires_explicit_pg_policy(tmp_path):
         assert not svc.validate_draft(d).valid
         field["time_policy"] = "utc_naive"
         assert svc.validate_draft(d).valid
+
+
+def test_worker_detaches_catalog_between_transactions_and_rolls_back(tmp_path):
+    store = MetadataStore(Control.local(tmp_path / "metadata.duckdb"))
+    with store.worker_scope():
+        with store._session(write=True) as query:
+            query("CREATE TABLE metadata.sentinel (id INTEGER)")
+        host = store._worker.host
+        with store._session() as query:
+            assert query("SELECT * FROM metadata.sentinel").fetchall() == []
+        assert host is not None and store._worker.host is host
+        # An independent process needs a write lock while the worker is alive.
+        subprocess.run(
+            [sys.executable, "-c", """
+import duckdb, sys
+with duckdb.connect(sys.argv[1]) as db:
+    db.execute('INSERT INTO metadata.metadata.sentinel VALUES (1)')
+""", store.control.value],
+            check=True, timeout=30,
+        )
+        with pytest.raises(RuntimeError, match="rollback"):
+            with store._session(write=True) as query:
+                query("INSERT INTO metadata.sentinel VALUES (2)")
+                raise RuntimeError("rollback")
+        with store._session() as query:
+            assert query("SELECT * FROM metadata.sentinel").fetchall() == [(1,)]
+    assert store._worker.host is None

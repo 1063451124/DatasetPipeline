@@ -159,8 +159,12 @@ class MongoAdapter:
             if options["max_document_bytes"] > hello["maxBsonObjectSize"]:
                 raise ValueError("DOCUMENT_LIMIT")
             snap = self._apply(target, session, rules["approved_changes"], recorded, apply, checkpoint)
+            # On a plain collection, an ordered retry cannot hide a validator
+            # or secondary index failure behind a duplicate _id.
+            plain = not snap.options_digest and all(idx.name == "_id_" for idx in snap.indexes)
             yield OrderedWriter(
-                col, Projection(rules, snap.wire_version >= 13), rules["policies"], hello, options
+                col, Projection(rules, snap.wire_version >= 13, for_insert=True),
+                rules["policies"], hello, options, plain=plain,
             )
 
     def _apply(self, target, session, changes, recorded, apply, checkpoint):
