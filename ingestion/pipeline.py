@@ -2,7 +2,6 @@
 
 import shutil
 import time
-from time import perf_counter_ns
 from collections import Counter
 from dataclasses import replace
 from uuid import uuid4
@@ -14,66 +13,11 @@ from .rejects import Outcomes
 from .repair import collect_anchors, group_selection_by_partition, has_selection, load_selection
 from .state import ACTIVE, DELAYS
 from .transform import Transform
+from .windows import WindowBuilder, position
 
 
 class PublicationError(Exception):
     pass
-
-
-def _position(part, index):
-    return dict(partition_id=part["partition_id"], record_index=index)
-
-
-def packages(reader, control, writer, transform, policies):
-    """Split by actual encoded size before admission, retaining any reader lookahead."""
-    pending = control.pending
-    while pending or control.state.remaining() and not reader.eof:
-        limit = pending["rows"] if pending else min(writer.max_rows, control.state.remaining())
-        start = reader.cursor
-        with control.measure("read"):
-            source = reader.read_batch(limit)
-        if pending and len(source) != limit:
-            raise SourceError("PENDING_RANGE")
-        batch = []
-        size = 0
-        totals = control.stats["stage_ns"]
-        transform_ns = prepare_ns = 0
-        for row in source:
-            started = perf_counter_ns()
-            result = transform(row)
-            converted = perf_counter_ns()
-            row_transform = converted - started
-            transform_ns += row_transform
-            if result.error and policies["on_invalid"] == "stop":
-                if batch:
-                    totals["transform"] = totals.get("transform", 0) + transform_ns
-                    totals["prepare"] = totals.get("prepare", 0) + prepare_ns
-                    yield start, _position(reader.binding, row.pos.record_index), batch, False
-                raise SourceError("INVALID_ROW")
-            result, length = writer.prepare(result)
-            row_prepare = perf_counter_ns() - converted
-            prepare_ns += row_prepare
-            if batch and size + length > writer.max_bytes:
-                if pending:
-                    raise SourceError("PENDING_SIZE")
-                end = _position(reader.binding, row.pos.record_index)
-                totals["transform"] = totals.get("transform", 0) + transform_ns - row_transform
-                totals["prepare"] = totals.get("prepare", 0) + prepare_ns - row_prepare
-                transform_ns = row_transform
-                prepare_ns = row_prepare
-                yield start, end, batch, False
-                if not control.state.remaining():
-                    return
-                start = end
-                batch = []
-                size = 0
-            batch.append(result)
-            size += length
-        totals["transform"] = totals.get("transform", 0) + transform_ns
-        totals["prepare"] = totals.get("prepare", 0) + prepare_ns
-        if batch:
-            yield start, reader.cursor, batch, reader.eof
-        pending = None
 
 
 class Pipeline:
@@ -119,20 +63,16 @@ class Pipeline:
             raise PublicationError from None
         c.cursor["published"] = c.state.counts.read
 
-    def _batch(self, writer, start, end, rows, eof):
+    def _batch(self, writer, window):
         c = self.c
         s = c.state
+        rows, end, eof = window.rows, window.end, window.eof
         done = {}
-        recover = bool(c.pending)
-        if not recover:
-            c.pending = dict(start=start, end=end, rows=len(rows), plan=self.plan.plan_digest)
-            c.save(s.admit(s.revision, s.owner_id, len(rows)), "write")
-        elif (
-            c.pending["plan"] != self.plan.plan_digest
-            or c.pending["start"]["record_index"] != start["record_index"]
-            or c.pending["end"]["record_index"] != end["record_index"]
-        ):
-            raise SourceError("PENDING_MISMATCH")
+        recover = c.pending is not None
+        if recover:
+            window.verify(c.pending, self.plan.plan_digest)
+        else:
+            c.admit(window, self.plan.plan_digest)
         for entry in c.pending.get("confirmed", ()):
             first, last, kind, code = entry[:4]
             detail = entry[4] if len(entry) > 4 else ""
@@ -162,11 +102,11 @@ class Pipeline:
             c.pending["stop"] = stop
             eof = False
             next_rec = rows[length].source.pos.record_index if length < len(rows) else end["record_index"]
-            end = _position(self.parts[s.completed_parts], next_rec)
+            end = position(self.parts[s.completed_parts], next_rec)
         if any(out.kind != "inserted" for out in results):
             self._receipts(done)
             try:
-                self.out.stage(results, start, s.counts.read)
+                self.out.stage(results, window.start, s.counts.read)
             except Exception:
                 raise PublicationError from None
         self._settle(results, end, eof, reason)
@@ -183,8 +123,8 @@ class Pipeline:
         with SourceReader.open(
             part, c.pending["start"], projection(self.rules), selection=selected, anchors=anchors
         ) as reader:
-            batch = next(packages(reader, c, writer, transform, self.rules["policies"]))
-            self._batch(writer, *batch)
+            builder = WindowBuilder(c, writer, transform, self.rules["policies"])
+            self._batch(writer, next(builder.windows(reader)))
 
     def _receipts(self, done):
         c = self.c
@@ -205,13 +145,14 @@ class Pipeline:
         c = self.c
         s = c.state
         increments = Counter()
-        examples = c.stats.setdefault("examples", [])
+        examples = list(c.stats.get("examples", ()))
+        unchecked = c.stats.get("unchecked_skipped", 0)
         for out in results:
             increments[
                 {"transform": "transform_rejected", "write": "write_rejected"}.get(out.kind, out.kind)
             ] += 1
             if out.code == "DUPLICATE_UNCHECKED":
-                c.stats["unchecked_skipped"] = c.stats.get("unchecked_skipped", 0) + 1
+                unchecked += 1
             if out.kind == "inserted" and len(examples) < 10:
                 examples.append(list(out.result.source.pos))
         if reason:
@@ -223,12 +164,8 @@ class Pipeline:
                 if self.selection_by_part is not None and self.selection_by_part[new.completed_parts]
                 else 1
             )
-            end = _position(self.parts[new.completed_parts], next_idx)
-        c.pending = None
-        for key in ("cookie", "runtime", "physical_line", "stream_record", "row_group", "row_in_group"):
-            c.cursor.pop(key, None)
-        c.cursor.update(end)
-        c.save(new, "settled")
+            end = position(self.parts[new.completed_parts], next_idx)
+        c.settle(new, end, examples, unchecked)
 
     def _cleanup_parts(self):
         try:
@@ -239,6 +176,7 @@ class Pipeline:
     def _drive(self, writer):
         c = self.c
         transform = Transform(self.rules, reopen_functions(self.plan), c.run_id)
+        builder = WindowBuilder(c, writer, transform, self.rules["policies"])
         columns = projection(self.rules)
         while c.state.completed_parts < len(self.parts):
             if not c.pending and not c.state.remaining() and c.state.counts.unsettled:
@@ -247,7 +185,7 @@ class Pipeline:
             part = self.parts[part_idx]
             selected = self.selection_by_part[part_idx] if self.selection_by_part is not None else None
             if selected is not None and not selected:
-                self._settle([], _position(part, 1), True, None)
+                self._settle([], position(part, 1), True, None)
                 continue
             cursor = c.pending["start"] if c.pending else c.cursor
             anchors = self.anchors_by_part.get(part["partition_id"])
@@ -257,8 +195,9 @@ class Pipeline:
                         raise SourceError("INVALID_EMPTY")
                     self._settle([], reader.cursor, True, None)
                     continue
-                for batch in packages(reader, c, writer, transform, self.rules["policies"]):
-                    self._batch(writer, *batch)
+                for window in builder.windows(reader):
+                    self._batch(writer, window)
+                    del window
                     if not c.state.remaining():
                         break
         self._publish()

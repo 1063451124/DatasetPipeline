@@ -36,7 +36,12 @@ class OrderedWriter:
         # Mongo accepts one insert_many up to maxWriteBatchSize docs and
         # maxMessageSizeBytes (16 MiB on 3.6+) per message; leave 16 KiB for
         # command overhead. Prefer the server's limits over tiny client defaults.
-        self.max_rows = min(options["package_rows"], hello["maxWriteBatchSize"])
+        # A transport limit is not a settlement barrier. Runs without the
+        # separate limit retain their original admission and replay boundaries.
+        self.max_rows = options["package_rows"]
+        self.send_rows = min(options.get("mongo_write_rows", self.max_rows), hello["maxWriteBatchSize"])
+        if "mongo_write_rows" not in options:
+            self.max_rows = self.send_rows
         self.max_bytes = min(options["max_bytes"], hello["maxMessageSizeBytes"] - 16384)
         self.document_limit = options["max_document_bytes"]
 
@@ -127,6 +132,21 @@ class OrderedWriter:
             for i in groups.pop(key):
                 done[i] = self._duplicate(rows[i], actual, False)
 
+    def _send(self, rows, todo, done, groups):
+        """Report a source-ordered prefix, including replies before a lost call."""
+        for offset in range(0, len(todo), self.send_rows):
+            indices = todo[offset : offset + self.send_rows]
+            docs = [rows[i].wire if isinstance(rows[i], EncodedResult) else rows[i].document for i in indices]
+            count, reason, detail = self._insert(docs)
+            for i in indices[:count]:
+                done[i] = Outcome(rows[i], "inserted")
+                if groups is not None:
+                    for j in groups.pop(rows[i].document["_id"])[1:]:
+                        done[j] = self._duplicate(rows[j], rows[i].document, False)
+            if reason is not None:
+                return offset + count, reason, detail
+        return len(todo), None, ""
+
     def write_batch(self, rows, done, *, recover=False):
         """Fill confirmed slots in place. Unresolved slots survive a lost reply."""
         todo = [i for i in range(len(rows)) if i not in done]
@@ -140,13 +160,7 @@ class OrderedWriter:
         groups = None
         suffix_checked = False
         while todo:
-            docs = [rows[i].wire if isinstance(rows[i], EncodedResult) else rows[i].document for i in todo]
-            count, reason, detail = self._insert(docs)
-            for i in todo[:count]:
-                done[i] = Outcome(rows[i], "inserted")
-                if groups is not None:
-                    for j in groups.pop(rows[i].document["_id"])[1:]:
-                        done[j] = self._duplicate(rows[j], rows[i].document, False)
+            count, reason, detail = self._send(rows, todo, done, groups)
             if reason is None:
                 break
             failed = todo[count]

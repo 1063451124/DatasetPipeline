@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import local
 from uuid import uuid4
 
-from .models import Page, Plan, RunSummary, Status, Target, canonical, digest, sanitize_text
+from .models import DEFAULT_PACKAGE_ROWS, Page, Plan, RunSummary, Status, Target, canonical, digest, sanitize_text
 
 DDL = """
 CREATE TABLE IF NOT EXISTS metadata.ingestion_plans (
@@ -295,16 +295,24 @@ class MetadataStore:
         parent_run_id=None,
         selection=None,
     ):
-        parts = self.get_plan(plan_id).payload["source_binding"]["partitions"]
+        plan = self.get_plan(plan_id).payload
+        parts = plan["source_binding"]["partitions"]
         options = {} if options is None else dict(options)
         if not isinstance(request_id, str) or not request_id.strip():
             raise ValueError("Missing create request ID")
-        if options.keys() - {"package_rows", "max_bytes", "workers", "max_rejected", "max_document_bytes"}:
+        if options.keys() - {
+            "package_rows", "mongo_write_rows", "max_bytes", "workers", "max_rejected", "max_document_bytes"
+        }:
             raise ValueError("Unknown run option")
         for name, value in options.items():
             if type(value) is not int or value < (0 if name == "max_rejected" else 1):
                 raise ValueError("Invalid run option")
-        options.setdefault("package_rows", 4096)
+        options.setdefault("package_rows", DEFAULT_PACKAGE_ROWS)
+        if "mongo_write_rows" in options:
+            if plan["target_identity"]["backend"] != "mongodb":
+                raise ValueError("mongo_write_rows requires a MongoDB target")
+            if options["mongo_write_rows"] > options["package_rows"]:
+                raise ValueError("mongo_write_rows exceeds package_rows")
         options.setdefault("max_bytes", 32 << 20)
         options.setdefault("max_document_bytes", 8 << 20)
         if options["max_document_bytes"] > options["max_bytes"] or (
