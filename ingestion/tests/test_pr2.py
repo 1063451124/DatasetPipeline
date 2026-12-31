@@ -1685,3 +1685,88 @@ def test_wire_reuse_nested_paths_and_error_preview(kind):
     bad = Result(result.source, dict(doc, invalid=2**80), key_preview=preview)
     failed, _ = writer.prepare(bad, 65536)
     assert failed.error.code == "BSON_ENCODING" and failed.key_preview is preview
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+@pytest.mark.parametrize("stage", ["transform", "prepare"])
+def test_rejected_payload_budget_and_frozen_replay(tmp_path, fmt, stage):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ingestion.targets.bson_values import Projection
+    from ingestion.targets.mongo_write import OrderedWriter
+    from ingestion.windows import WindowBuilder
+
+    n = 17
+    path = tmp_path / f"invalid.{fmt}"
+    text = "x" * 4096
+    if fmt == "csv":
+        path.write_text("v\n" + (text + "\n") * n)
+    else:
+        pq.write_table(pa.table({"v": [text] * n}), path, row_group_size=3)
+    part = binding(path, ["v"], n)
+    fields = [field("int32" if stage == "transform" else "string")]
+    key = dict(mode="generated", type="string")
+    transform_row = transform(fields, key, pg=False, run_id="0" * 32)
+    projection = Projection(dict(id_rule=key, fields=fields, derived=[]), modern=True)
+    writer = OrderedWriter(
+        None, projection, dict(check_conflicts=True, quarantine_write_errors=True),
+        dict(maxWriteBatchSize=100000, maxMessageSizeBytes=48000000),
+        dict(package_rows=n, max_bytes=16384, max_document_bytes=2048),
+    )
+    control = SimpleNamespace(
+        state=State(Counts(n)).start("run", 0, "w", None), pending=None,
+        stats={"stage_ns": {}}, measure=lambda stage: nullcontext(),
+    )
+    builder = WindowBuilder(control, writer, transform_row, {"on_invalid": "quarantine"})
+    with SourceReader.open(part) as reader:
+        batches = list(builder.windows(reader))
+    assert all(1 <= len(batch.rows) < 4 for batch in batches)
+    results = [r for batch in batches for r in batch.rows]
+    assert [r.source.pos.record_index for r in results] == list(range(1, n + 1))
+    assert all(r.error and r.error.__traceback__ is None for r in results)
+    assert all((r.document is None) == (stage == "transform") for r in results)
+    # Old pending windows counted failed rows as zero bytes. Their range is indivisible.
+    control.pending = dict(start=batches[0].start, end=batches[-1].end, rows=n, plan="frozen")
+    with SourceReader.open(part) as reader:
+        replay, = builder.windows(reader)
+    replay.verify(control.pending, "frozen")
+    assert [r.error.code for r in replay.rows] == [r.error.code for r in results]
+
+
+@pytest.mark.parametrize("pg", [False, True])
+def test_later_function_cannot_change_projected_struct_members(pg):
+    def normalize(objects):
+        objects[0]["n"] = 123
+        return "ok"
+
+    derived = dict(function="normalize", inputs=["v"], path=["status"], type="string", nullable=False)
+    project = transform(
+        [field("array<object>")],
+        {"mode": "source", "source": "id", "type": "string"},
+        derived=[derived], funcs={"normalize": normalize}, pg=pg,
+    )
+    result = project(row([{"n": 1, "optional": None}], id="row"))
+    assert result.document["status"] == "ok"
+    assert result.document["items"] == [{"n": 1, "optional": None}]
+
+
+@pytest.mark.parametrize("pg", [False, True])
+@pytest.mark.parametrize("kind", ["map", "object", "json"])
+def test_compiled_object_member_policies_and_error_paths(pg, kind):
+    rule = field(kind, members=[
+        {"path": "$/count", "type": "int32", "missing": "error"},
+        {"path": "$/absent", "type": "string", "missing": "null", "nullable": True},
+        {"path": "$/ignored", "type": "string", "missing": "omit"},
+    ])
+    project = transform([rule], pg=pg)
+    item = {"count": "2", "描述": [None, 4.5, "ok"]}
+    assert project(row(item)).document["items"] == {"count": 2, "描述": item["描述"], "absent": None}
+    assert item == {"count": "2", "描述": [None, 4.5, "ok"]}
+    missing = project(row({})).error
+    assert (missing.code, missing.path) == ("MISSING", ("items", "count"))
+    invalid = [("NON_FINITE", float("nan")), ("INVALID_UNICODE", "\udc00")]
+    invalid.append(("NUL", "x\0y") if pg else ("INTEGER_OVERFLOW", 2**63))
+    for code, value in invalid:
+        bad = project(row({"count": 1, "nested": [None, value]})).error
+        assert (bad.code, bad.path) == (code, ("items", "nested", 1))

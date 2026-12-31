@@ -162,7 +162,7 @@ class Projection:
                 parent = get(doc, path[:-1])
                 parent[path[-1]] = _physical(parent[path[-1]], kind, node, self.long)
             if self.key_error is not None:
-                raise self.key_error
+                return Result(result.source, doc, self.key_error, key_preview=result.key_preview), 0
             for key, kind in self.containers:
                 value = doc.get(key)
                 if isinstance(value, (dict, list)):

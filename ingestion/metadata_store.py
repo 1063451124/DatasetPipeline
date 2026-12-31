@@ -379,6 +379,7 @@ class MetadataStore:
             stats.get("retry_at"),
             row[11],
             tuple(sorted(stats.get("stage_ns", {}).items())),
+            pending_rows=_decode(row[7], self.pg).get("rows", 0) if row[7] is not None else 0,
         )
 
     def get_run(self, run_id):

@@ -5,6 +5,7 @@ from typing import NamedTuple
 
 from ..models import Outcome, sanitize_text
 from .bson_values import EncodedResult
+from .recovery import RecoverableWriter
 
 ROW_ERRORS = {22, 52, 53, 55, 56, 57, 121, 171, 201, 357, 378, 10334, 11000, 16755}
 
@@ -34,7 +35,7 @@ class SendFailure(NamedTuple):
     detail: str
 
 
-class OrderedWriter:
+class OrderedWriter(RecoverableWriter):
     def __init__(self, col, projection, policies, hello, options, *, plain=False):
         self.col = col
         self.projection = projection
@@ -84,14 +85,6 @@ class OrderedWriter:
         if page:
             fetch()
         return found
-
-    def _duplicate(self, row, actual, recovery):
-        if self.compare or recovery:
-            if not self.projection.differences(row.document, actual):
-                return Outcome(row, "skipped", "RECOVERED_EQUAL" if recovery else "DUPLICATE_EQUAL")
-            if self.compare:
-                return Outcome(row, "conflict", "DUPLICATE_CONFLICT")
-        return Outcome(row, "skipped", "DUPLICATE_UNCHECKED")
 
     def _insert(self, docs):
         from pymongo.errors import BulkWriteError, ConnectionFailure, WriteConcernError, OperationFailure
@@ -157,14 +150,7 @@ class OrderedWriter:
 
     def write_batch(self, rows, done, *, recover=False):
         """Fill confirmed slots in place. Unresolved slots survive a lost reply."""
-        todo = [i for i in range(len(rows)) if i not in done]
-        if recover:
-            found = self.lookup(rows[i].document["_id"] for i in todo)
-            for i in todo:
-                doc = found.get(rows[i].document["_id"])
-                if doc is not None:
-                    done[i] = self._duplicate(rows[i], doc, True)
-            todo = [i for i in todo if i not in done]
+        todo = self.candidates(rows, done, recover=recover)
         groups = None
         suffix_checked = False
         while todo:

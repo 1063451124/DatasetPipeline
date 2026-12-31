@@ -88,16 +88,24 @@ def _object(value, path, allow_map):
 
 
 def _untyped(value, path, pg, text):
-    if isinstance(value, str):
-        try:
-            value.encode("utf-8")
-        except UnicodeError as exc:
-            raise FieldError("INVALID_UNICODE", path) from exc
-        if not text and pg and "\0" in value:
-            raise FieldError("NUL", path)
-    elif type(value) is int:
+    """Validate every untyped scalar in the general and compiled walkers."""
+    kind = type(value)
+    if kind is int:
         if not text and not pg and not -(2**63) <= value < 2**63:
             raise FieldError("INTEGER_OVERFLOW", path)
+    elif kind is float:
+        if not math.isfinite(value):
+            raise FieldError("NON_FINITE", path)
+    elif kind is bool:
+        return value
+    elif isinstance(value, str):
+        if not value.isascii():
+            try:
+                value.encode("utf-8")
+            except UnicodeError as exc:
+                raise FieldError("INVALID_UNICODE", path) from exc
+        if not text and pg and "\0" in value:
+            raise FieldError("NUL", path)
     elif isinstance(value, Decimal):
         if not value.is_finite() or abs(value.adjusted()) > 131072:
             raise FieldError("NUMERIC_RANGE", path)
@@ -108,10 +116,7 @@ def _untyped(value, path, pg, text):
             return f
         if not text and (value.adjusted() >= 131072 or value.as_tuple().exponent < -16383):
             raise FieldError("NUMERIC_RANGE", path)
-    elif type(value) is float:
-        if not math.isfinite(value):
-            raise FieldError("NON_FINITE", path)
-    elif type(value) is not bool:
+    else:
         raise FieldError("UNSUPPORTED_LEAF", path)
     return value
 
@@ -259,20 +264,14 @@ def convert_nested(value, rule, pg, scalar, members, *, element=None):
     return visit(value, root, None, None, members, rule["nullable"], local=rule)
 
 
-def _fast_untyped(value, pg):
-    try:
-        return _untyped(value, (), pg, False)
-    except FieldError:
-        raise Fallback from None
-
-
 def _fast_key(key, pg):
     if type(key) is not str or "\0" in key:
         raise Fallback
-    try:
+    if not key.isascii():
         _untyped(key, (), pg, False)
-    except FieldError:
-        raise Fallback from None
+
+
+_JSON_SCALARS = (int, float, str, bool, Decimal)
 
 
 def _fast_json(value, pg):
@@ -280,8 +279,6 @@ def _fast_json(value, pg):
     if value is None:
         return None
     kind = type(value)
-    if kind in (bool, int, float, str, Decimal):
-        return _fast_untyped(value, pg)
     if kind is dict:
         changed = None
         for key, child in value.items():
@@ -301,6 +298,8 @@ def _fast_json(value, pg):
                     changed = list(value)
                 changed[index] = converted
         return value if changed is None else changed
+    if kind in _JSON_SCALARS:
+        return _untyped(value, (), pg, False)
     raise Fallback
 
 
@@ -339,37 +338,41 @@ def compile_nested(rule, pg, primitive):
                 return [child(item) for item in value]
 
             return array
-        if kind in ("object", "map"):
+        if kind in ("object", "map", "json"):
             if None in node:
                 return slow
             child_kind, child_policy = child_type_policy(kind, time_policy)
-            children = {
-                key: compile_node(branch, child_kind, child_policy, depth + 1, True)
-                for key, branch in node.items() if key is not RULE
-            }
+            children = {}
             required = []
             filled = []
             for key, branch in node.items():
                 if key is RULE:
                     continue
+                convert = compile_node(branch, child_kind, child_policy, depth + 1, True)
+                children[key] = convert
                 missing = _missing_policy(branch, rule)
                 if missing == "error":
                     required.append(key)
                 elif missing == "null":
-                    filled.append((key, children[key]))
+                    filled.append((key, convert))
 
             def object_node(value):
                 if value is None:
                     if not nullable:
                         raise Fallback
                     return None
+                if kind == "json" and not children:
+                    return _fast_json(value, pg)
                 if type(value) is not dict:
                     raise Fallback
+                # A later user function may mutate the source. Always own this projection.
                 out = {}
                 for key, child in value.items():
                     _fast_key(key, pg)
-                    convert = children.get(key)
-                    out[key] = _fast_json(child, pg) if convert is None else convert(child)
+                    if children and key in children:
+                        out[key] = children[key](child)
+                    else:
+                        out[key] = _fast_json(child, pg)
                 for key in required:
                     if key not in value:
                         raise Fallback
@@ -379,51 +382,6 @@ def compile_nested(rule, pg, primitive):
                 return out
 
             return object_node
-        if kind == "json":
-            keys = [key for key in node if key is not RULE]
-            if not keys:
-                def json_generic(value):
-                    if value is None:
-                        if not nullable:
-                            raise Fallback
-                        return None
-                    return _fast_json(value, pg)
-
-                return json_generic
-            if None in node:
-                return slow
-            child_kind, child_policy = child_type_policy(kind, time_policy)
-            children = {key: compile_node(node[key], child_kind, child_policy, depth + 1, True) for key in keys}
-            required = []
-            filled = []
-            for key in keys:
-                missing = _missing_policy(node[key], rule)
-                if missing == "error":
-                    required.append(key)
-                elif missing == "null":
-                    filled.append((key, children[key]))
-
-            def json_object(value):
-                if value is None:
-                    if not nullable:
-                        raise Fallback
-                    return None
-                if type(value) is dict:
-                    out = {}
-                    for key, child in value.items():
-                        _fast_key(key, pg)
-                        convert = children.get(key)
-                        out[key] = _fast_json(child, pg) if convert is None else convert(child)
-                    for key in required:
-                        if key not in value:
-                            raise Fallback
-                    for key, child in filled:
-                        if key not in value:
-                            out[key] = child(None)
-                    return out
-                raise Fallback
-
-            return json_object
         if kind in TIME_TYPES:
             if pg and (depth != 1 or not root_type.startswith("array<" + kind + ">")):
                 return slow
@@ -468,4 +426,13 @@ def compile_nested(rule, pg, primitive):
 
         return leaf
 
-    return compile_node(members, None, None, 0, rule["nullable"], local=rule)
+    compiled = compile_node(members, None, None, 0, rule["nullable"], local=rule)
+
+    def convert(value):
+        try:
+            return compiled(value)
+        except FieldError:
+            # Reconstruct precise error paths once, using the general walker.
+            raise Fallback from None
+
+    return convert

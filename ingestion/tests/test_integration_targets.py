@@ -225,14 +225,23 @@ class Case:
         self.conn = db.conn
         self.root = db.root
 
-    def draft(self, *parts, columns=("key", "v"), types=("string", "int32")):
+    def draft(self, *parts, columns=("key", "v"), types=("string", "int32"), fmt="csv"):
         files = []
         for n, rows in enumerate(parts):
-            path = self.root / f"{n}.csv"
-            with path.open("w", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(columns)
-                writer.writerows(rows)
+            path = self.root / f"{n}.{fmt}"
+            if fmt == "csv":
+                with path.open("w", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(columns)
+                    writer.writerows(rows)
+            elif fmt == "parquet":
+                import pyarrow as pa
+                import pyarrow.parquet as pq
+
+                table = pa.table(dict(zip(columns, zip(*rows), strict=True)))
+                pq.write_table(table, path, row_group_size=2)
+            else:
+                raise ValueError(fmt)
             files.append(str(path))
         result = run_probe(
             files, self.root / "out", catalog=self.db.control.value, dataset_name="integration"
@@ -756,7 +765,7 @@ def monitor(db):
     return commands.events
 
 
-def direct(target):
+def direct(target, max_records=None):
     from ingestion.pipeline import Pipeline
     from ingestion.run_control import RunControl
     from ingestion.dispatch import run_lock
@@ -765,7 +774,7 @@ def direct(target):
     with run_lock(target.root, target.rid):
         c = RunControl(svc._store, target.rid)
         request = uuid4().hex
-        c.register(request, c.state.revision, None)
+        c.register(request, c.state.revision, max_records)
         c.reload()
         Pipeline(c, target.root, svc._adapter(target.db.target), target.conn).execute(request)
     return svc.get_run(target.rid)
@@ -1091,17 +1100,23 @@ def test_mongo_duplicate_in_later_send_and_across_windows(target):
     assert [d["v"] for d in target.db.documents()] == [1, 2, 3, 4, 5]
 
 
+def interrupt_settlement(store, row):
+    update = store.update_run
+
+    def interrupt(*args, **changes):
+        state = changes.get("stats_and_error_json", {})
+        if state.get("phase") == "settled" and state["read"] == row:
+            raise RuntimeError("interrupted before settlement")
+        return update(*args, **changes)
+
+    return interrupt
+
+
 def test_i_commit_failure_preserves_replay_boundary(target, monkeypatch):
     target.prepare(target.draft([("A", 1), ("B", 2), ("C", 3)]), package_rows=2)
-    original = target.svc._store.update_run
-
-    def fail_before_commit(*args, **changes):
-        if changes.get("stats_and_error_json", {}).get("phase") == "settled":
-            raise RuntimeError("interrupted before CAS")
-        return original(*args, **changes)
-
+    store = target.svc._store
     with monkeypatch.context() as m:
-        m.setattr(target.svc._store, "update_run", fail_before_commit)
+        m.setattr(store, "update_run", interrupt_settlement(store, 2))
         result = direct(target)
     assert result.status == "failed" and result.read == 0
     record = target.svc._store.load_run(target.rid)
@@ -1227,3 +1242,161 @@ def test_mongo_struct_wire_preserves_utc_and_conflicts(target):
     doc = target.db.col.find_one({"_id": "A"})
     assert doc["ts"] == expected and doc["fold"]["items"] == items
     assert target.outcomes("rejected")[0]["record_index"] == 3
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+def test_mongo_split_replay_preserves_anchor_and_reject_integrity(target, monkeypatch, fmt):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rows = [(key + "x" * 250, i) for i, key in enumerate("ABC")]
+    key = rows[1][0]
+    target.db.col.insert_one(dict(_id=key, key=key, v=78, run_id="prior"))
+    target.prepare(target.draft(rows, fmt=fmt), package_rows=3, max_bytes=800, max_document_bytes=800)
+    store = target.svc._store
+    with monkeypatch.context() as m:
+        m.setattr(store, "update_run", interrupt_settlement(store, 2))
+        interrupted = direct(target)
+    assert interrupted.status == "failed" and interrupted.read == 1
+    anchor = store.load_run(target.rid)["pending"]["start"]
+    assert set(anchor) == {"partition_id", "record_index"} and anchor["record_index"] == 2
+    fragment, = (target.path / "parts" / "rejects").glob("*.parquet")
+    intact = fragment.read_bytes()
+    table = pq.read_table(fragment)
+    assert json.loads(table["anchor_json"][0].as_py()) == anchor
+    altered = table.set_column(table.schema.get_field_index("reason"), "reason", pa.array(["changed"]))
+    pq.write_table(altered, fragment)
+    corrupt = fragment.read_bytes()
+    assert direct(target).reason_code == "PUBLISH_ERROR"
+    assert fragment.read_bytes() == corrupt
+    fragment.write_bytes(intact)
+    assert stats(direct(target)) == [3, 2, 0, 1]
+    assert [d["v"] for d in target.db.documents()] == [0, 78, 2]
+    assert [(r["record_index"], r["stage"]) for r in target.outcomes("rejected")] == [(2, "conflict")]
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+@pytest.mark.parametrize("sent", [0, 6])
+def test_i_pending_budget_reconciles_without_sending(target, monkeypatch, fmt, sent):
+    from ingestion.targets.mongo_write import OrderedWriter
+    from ingestion.targets.postgres_write import PostgresWriter
+
+    rows = [(str(i), i) for i in range(9)]
+    target.prepare(target.draft(rows, fmt=fmt), package_rows=6)
+    store = target.svc._store
+    writer = OrderedWriter if target.db.backend == "mongodb" else PostgresWriter
+
+    def no_write(*args, **kwargs):
+        pytest.fail("a short recovery request must never enter the write path")
+
+    def before_send(*args, **kwargs):
+        raise RuntimeError("interrupted before send")
+
+    with monkeypatch.context() as m:
+        if sent:
+            m.setattr(store, "update_run", interrupt_settlement(store, 6))
+        else:
+            m.setattr(writer, "write_batch", before_send)
+        assert direct(target).status == "failed"
+    frozen = store.load_run(target.rid)["pending"]
+    assert frozen["rows"] == 6 and len(target.db.documents()) == sent
+    with monkeypatch.context() as m:
+        m.setattr(writer, "write_batch", no_write)
+        paused = direct(target, 1)
+    assert paused.status == "paused" and stats(paused) == [sent, 0, sent, 0]
+    assert len(target.db.documents()) == sent
+    rec = store.load_run(target.rid)
+    assert rec["owner"] is None and rec["cursor"]["end_record"] == 1
+    if sent:
+        assert paused.reason_code == "LIMIT" and rec["pending"] is None
+        assert [r["reason_code"] for r in target.outcomes("skipped")] == ["RECOVERED_EQUAL"] * sent
+    else:
+        assert paused.reason_code == "PENDING_BUDGET" and paused.pending_rows == 6
+        assert rec["pending"] == frozen and rec["cursor"]["record_index"] == 1
+    assert stats(direct(target)) == [9, 9 - sent, sent, 0]
+    assert [d["v"] for d in target.db.documents()] == list(range(9))
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+def test_mongo_partial_pending_respects_new_budget(target, fmt, monkeypatch):
+    from ingestion.targets.mongo_write import OrderedWriter
+
+    rows = [(str(i), i) for i in range(9)]
+    target.prepare(target.draft(rows, fmt=fmt), package_rows=6, mongo_write_rows=2)
+    commands = monitor(target.db)
+    send = OrderedWriter._insert
+
+    def before_second(writer, docs):
+        if any("insert" in cmd for cmd in commands):
+            raise RuntimeError("interrupted before second send")
+        return send(writer, docs)
+
+    with monkeypatch.context() as m:
+        m.setattr(OrderedWriter, "_insert", before_second)
+        assert direct(target).status == "failed"
+    store = target.svc._store
+    frozen = store.load_run(target.rid)["pending"]
+    assert frozen["confirmed"] == [[0, 2, "inserted", ""]]
+    commands.clear()
+    paused = direct(target, 1)
+    assert paused.reason_code == "PENDING_BUDGET" and paused.pending_rows == 6
+    assert paused.status == "paused" and paused.read == 0
+    assert not any("insert" in cmd for cmd in commands)
+    assert [cmd["filter"] for cmd in commands if "find" in cmd] == [
+        {"_id": {"$in": ["2", "3", "4", "5"]}}
+    ]
+    assert len(target.db.documents()) == 2
+    assert store.load_run(target.rid)["pending"] == frozen
+    assert stats(direct(target, 6)) == [6, 6, 0, 0]
+    assert stats(direct(target)) == [9, 9, 0, 0]
+    assert [d["_id"] for cmd in commands if "insert" in cmd for d in cmd["documents"]] == list("2345678")
+
+
+def test_mongo_stop_receipt_committed_without_reply(target, monkeypatch):
+    target.db.col.insert_many([dict(_id=k, key=k, v=v, run_id="prior") for k, v in [("A", 1), ("X", 3)]])
+    target.db.col.create_index("v", unique=True)
+    draft = target.draft([("A", 1), ("B", 2), ("C", 3), ("D", 4)])
+    draft.quarantine_write_errors = False
+    target.prepare(draft)
+    store = target.svc._store
+    update = store.update_run
+    stops = []
+
+    def lose_reply(*args, **changes):
+        revision = update(*args, **changes)
+        if changes.get("stats_and_error_json", {}).get("phase") == "receipts":
+            stops.append(changes["pending_json"]["stop"])
+            raise ConnectionError("reply lost after commit")
+        return revision
+
+    monkeypatch.setattr(store, "update_run", lose_reply)
+    result = direct(target)
+    assert stops == [[2, "MONGO_11000"]]
+    assert result.status == "failed" and result.reason_code == "MONGO_11000"
+    assert stats(result) == [2, 1, 1, 0]
+    rec = store.load_run(target.rid)
+    assert rec["owner"] is None and rec["pending"] is None and rec["cursor"]["record_index"] == 3
+    assert [r["_id"] for r in target.db.documents()] == ["A", "B", "X"]
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+def test_i_rejection_budget_preserves_every_position_and_suffix(target, fmt, monkeypatch):
+    invalid = [(str(i), "x" * 4096) for i in range(9)]
+    draft = target.draft(invalid + [("ok", "42")], fmt=fmt)
+    target.prepare(draft, package_rows=10, max_bytes=16384, max_document_bytes=2048)
+    store = target.svc._store
+    update = store.update_run
+    admitted = []
+
+    def trace(*args, **changes):
+        if changes.get("stats_and_error_json", {}).get("phase") == "write":
+            admitted.append(changes["pending_json"]["rows"])
+        return update(*args, **changes)
+
+    monkeypatch.setattr(store, "update_run", trace)
+    assert stats(direct(target)) == [10, 1, 0, 9]
+    assert sum(admitted) == 10 and max(admitted) <= 4
+    assert [(doc["_id"], doc["v"]) for doc in target.db.documents()] == [("ok", 42)]
+    assert [(r["record_index"], r["stage"], r["truncated"]) for r in target.outcomes("rejected")] == [
+        (i, "transform", True) for i in range(1, 10)
+    ]

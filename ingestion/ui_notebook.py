@@ -491,6 +491,12 @@ class _Panel:
             if summary.parent_run_id
             else ""
         )
+        budget_line = ""
+        if summary.reason_code == "PENDING_BUDGET":
+            budget_line = (
+                f"<div>上次未决范围仍需补写。本次未写入，请将额度设为至少 {summary.pending_rows} 条"
+                "或选择读完剩余数据后继续。</div>"
+            )
         self.run_status.value = (
             "<div style='border:1px solid #ccc;padding:8px;'>"
             f"<div><b>run_id</b>: {escape(summary.run_id)} · <b>revision</b>: {summary.revision}</div>"
@@ -498,7 +504,7 @@ class _Panel:
             f"<div><b>status</b>: {escape(summary.status.value)} · "
             f"<b>reason_code</b>: {escape(str(summary.reason_code))} · "
             f"<b>phase</b>: {escape(summary.phase)}</div>"
-            f"{timing_line}"
+            f"{budget_line}{timing_line}"
             f"<div><b>read</b>: {summary.read}（已结算） · <b>inserted</b>: {summary.inserted} · "
             f"<b>skipped</b>: {summary.skipped} · <b>rejected</b>: {summary.rejected}</div>"
             f"<div><b>未结算 (unsettled)</b>: {summary.unsettled} · "

@@ -228,6 +228,7 @@ class RunSummary:
     retry_at: str | None
     parent_run_id: str | None = None
     stage_ns: tuple[tuple[str, int], ...] = ()
+    pending_rows: int = 0
 
 
 class Page(NamedTuple):

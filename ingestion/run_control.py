@@ -173,7 +173,9 @@ class RunControl:
             except Exception:
                 record = self.store.load_run(self.run_id)
                 if (
-                    record["cursor"] == cursor
+                    record["summary"].revision > self.state.revision
+                    and record["summary"].reason_code == new.reason
+                    and record["cursor"] == cursor
                     and record["pending"] == pending
                     and record["stats"] == stats
                     and record["owner"] == new.owner_id

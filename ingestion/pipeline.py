@@ -86,7 +86,12 @@ class Pipeline:
             stop = (len(rows), None)
             try:
                 with c.measure("write"):
-                    stop = writer.write_batch(rows, done, recover=recover)
+                    if recover and s.pending_exceeds_budget:
+                        # Reconcile the entire frozen range, but never send a partial replacement.
+                        if writer.candidates(rows, done, recover=True):
+                            return
+                    else:
+                        stop = writer.write_batch(rows, done, recover=recover)
             except ConnectionError:
                 self._receipts(done)
                 if recover:
@@ -99,14 +104,16 @@ class Pipeline:
         length, reason = stop
         results = [done[i] for i in range(length)]
         if reason:
-            c.pending["stop"] = stop
             eof = False
             next_rec = rows[length].source.pos.record_index if length < len(rows) else end["record_index"]
             end = position(self.parts[s.completed_parts], next_rec)
-        if any(out.kind != "inserted" for out in results):
-            self._receipts(done)
+        has_outcomes = any(out.kind != "inserted" for out in results)
+        if reason or has_outcomes:
+            self._receipts(done, stop=[length, reason] if reason else None)
+        if has_outcomes:
             try:
-                self.out.stage(results, window.start, s.counts.read)
+                # Reopening can enrich the reader cursor. Persist the original anchor verbatim.
+                self.out.stage(results, c.pending["start"], s.counts.read)
             except Exception:
                 raise PublicationError from None
         self._settle(results, end, eof, reason)
@@ -126,7 +133,7 @@ class Pipeline:
             builder = WindowBuilder(c, writer, transform, self.rules["policies"])
             self._batch(writer, next(builder.windows(reader)))
 
-    def _receipts(self, done):
+    def _receipts(self, done, *, stop=None):
         c = self.c
         ranges = []
         for i in sorted(done):
@@ -138,8 +145,10 @@ class Pipeline:
                 ranges[-1][1] += 1
             else:
                 ranges.append([i, i + 1, *tag])
-        c.pending["confirmed"] = ranges
-        c.save(c.state, "receipts")
+        pending = dict(c.pending, confirmed=ranges)
+        if stop is not None:
+            pending["stop"] = stop
+        c.save(c.state, "receipts", pending=pending)
 
     def _settle(self, results, end, eof, reason):
         c = self.c
@@ -200,6 +209,8 @@ class Pipeline:
                     del window
                     if not c.state.remaining():
                         break
+            if c.state.pending_exceeds_budget:
+                break
         self._publish()
         s = c.state
         new = s.boundary(s.revision, s.owner_id, published=True, eof=s.completed_parts == len(self.parts))
