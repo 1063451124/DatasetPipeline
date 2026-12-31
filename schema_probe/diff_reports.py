@@ -25,10 +25,6 @@ _UNSIGNED_INT_WIDENING: dict[str, int] = {
     "uint64": 4,
     "uint128": 5,
 }
-_INT_WIDENING_ORDER: dict[str, int] = {
-    **_SIGNED_INT_WIDENING,
-    **_UNSIGNED_INT_WIDENING,
-}
 
 
 def _load_report(report: str | Path | ProbeReport) -> ProbeReport:
@@ -117,7 +113,6 @@ def diff_probe_reports(
     type_drifts: list[dict[str, Any]] = []
     null_rate_shifts: list[dict[str, Any]] = []
     new_risks: list[dict[str, Any]] = []
-    any_became_nullable = False
 
     old_fields = old_dict.get("fields", {})
     new_fields = new_dict.get("fields", {})
@@ -143,14 +138,12 @@ def diff_probe_reports(
                 }
             )
 
-        old_null = _null_count(old_f)
-        new_null = _null_count(new_f)
-        old_rate = (old_null / old_rows_total) if old_rows_total > 0 else 0.0
-        new_rate = (new_null / new_rows_total) if new_rows_total > 0 else 0.0
-        became_nullable = old_null == 0 and new_null > 0
-        if became_nullable:
-            any_became_nullable = True
-        if abs(new_rate - old_rate) > float(null_rate_threshold):
+        # A zero-row batch supplies no evidence about nullability.
+        comparable = old_rows_total > 0 and new_rows_total > 0
+        old_rate = _null_count(old_f) / old_rows_total if comparable else 0.0
+        new_rate = _null_count(new_f) / new_rows_total if comparable else 0.0
+        became_nullable = old_rate == 0 and new_rate > 0
+        if became_nullable or abs(new_rate - old_rate) > null_rate_threshold:
             null_rate_shifts.append(
                 {
                     "column": col,
@@ -178,7 +171,7 @@ def diff_probe_reports(
     breaking = bool(
         removed_columns
         or any(item["classification"] == "incompatible" for item in type_drifts)
-        or any_became_nullable
+        or any(item["became_nullable"] for item in null_rate_shifts)
     )
 
     return {
@@ -252,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
         "--null-threshold",
         type=float,
         default=0.05,
-        help="Minimum absolute null-rate delta to report (default: 0.05)",
+        help="Null-rate delta threshold (default: 0.05). First observed nulls are always reported.",
     )
     parser.add_argument(
         "--fail-on-breaking",

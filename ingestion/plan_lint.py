@@ -141,16 +141,22 @@ def _summarize_ddl_action(action: Any) -> str:
     return sanitize_text(op)
 
 
-def _has_frozen_python_functions(functions_value: Any) -> bool:
-    if isinstance(functions_value, str):
-        return bool(functions_value.strip())
-    if isinstance(functions_value, dict):
-        if any(functions_value.get(k) for k in ("source", "functions", "definitions", "sha256", "names")):
-            return True
-        return bool(functions_value)
-    if isinstance(functions_value, list):
-        return bool(functions_value)
-    return False
+def _check_functions(frozen, id_rule, derived, errors):
+    """Check the approved source as data. Never bind or execute user functions."""
+    if frozen is None:
+        if any(isinstance(rule, dict) and (rule.get("function") or rule.get("mode") == "python")
+               for rule in (id_rule, *derived)):
+            errors.append("Missing frozen functions for Python mapping")
+        return
+    if not isinstance(frozen, dict) or not isinstance(frozen.get("source"), str):
+        errors.append("Invalid frozen function source")
+        return
+    try:
+        matches = digest(frozen["source"]) == frozen.get("sha256")
+    except UnicodeError:
+        matches = False
+    if not matches:
+        errors.append("Function digest mismatch")
 
 
 def _summarize_id_rule(id_rule: Any) -> dict[str, Any]:
@@ -188,7 +194,10 @@ def inspect_exported_plan(plan_input: str | Path | dict[str, Any]) -> dict[str, 
         if meta["plan_version"] is not None and meta["plan_version"] != 2:
             errors.append(f"Expected plan_version == 2, got {meta['plan_version']!r}")
 
-        if meta["plan_digest"] is not None:
+        envelope = payload is not raw
+        if envelope and meta["plan_digest"] is None:
+            errors.append("Missing required plan_digest in exported plan")
+        elif meta["plan_digest"] is not None:
             if not isinstance(meta["plan_digest"], str) or meta["plan_digest"] != computed_digest:
                 errors.append(
                     f"Plan digest mismatch: expected {meta['plan_digest']!r}, computed {computed_digest!r}"
@@ -235,7 +244,8 @@ def inspect_exported_plan(plan_input: str | Path | dict[str, Any]) -> dict[str, 
         warnings.append("WRITE_ERROR_QUARANTINE_DISABLED")
     if ordered_actions:
         warnings.append("DDL_ACTIONS_APPROVED")
-    if _has_frozen_python_functions(functions_value):
+    _check_functions(functions_value, id_rule, derived, errors)
+    if functions_value is not None:
         warnings.append("CUSTOM_PYTHON_FUNCTIONS_FROZEN")
 
     written_fields = sum(1 for item in fields if isinstance(item, dict) and item.get("write", True) is True)
@@ -246,7 +256,11 @@ def inspect_exported_plan(plan_input: str | Path | dict[str, Any]) -> dict[str, 
         if isinstance(item, dict) and item.get("write", True) is True and item.get("storage") == "item_json_text"
     )
 
-    observation_id = meta.get("observation_id") or source_binding.get("observation_id")
+    observation_id = source_binding.get("observation_id")
+    if not isinstance(observation_id, str) or not observation_id.strip():
+        errors.append("Missing source_binding.observation_id")
+    elif ("plan_json" in raw or "observation_id" in raw) and meta["observation_id"] != observation_id:
+        errors.append("Envelope observation_id does not match source_binding.observation_id")
     plan_id = meta.get("plan_id")
 
     return {

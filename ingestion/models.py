@@ -9,6 +9,10 @@ from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
 
+DEFAULT_PACKAGE_ROWS = 4096
+BULK_PACKAGE_ROWS = 16384
+
+
 _URI_USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@")
 _DSN_SECRET = re.compile(r"(?i)\b(password|pass|pwd|secret|token)\s*=\s*(?:'[^']*'|\S+)")
 
@@ -224,6 +228,7 @@ class RunSummary:
     retry_at: str | None
     parent_run_id: str | None = None
     stage_ns: tuple[tuple[str, int], ...] = ()
+    pending_rows: int = 0
 
 
 class Page(NamedTuple):

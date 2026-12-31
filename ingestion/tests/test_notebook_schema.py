@@ -226,3 +226,23 @@ def test_run_panel_explains_settled_read_and_stage_times(reviewed):
     panel._render_run(replace(prior, stage_ns=(("read", 125_000_000), ("transform", 1_500_000_000))))
     assert "源读取 0.125s" in panel.run_status.value
     assert "转换 1.500s" in panel.run_status.value
+    panel._render_run(replace(prior, status=Status.PAUSED, reason_code="PENDING_BUDGET", pending_rows=6))
+    assert "至少 6 条" in panel.run_status.value
+    panel._render_run(prior)
+    assert "至少 6 条" not in panel.run_status.value
+
+
+def test_new_run_window_is_explicit_and_frozen(reviewed):
+    panel, _ = reviewed
+    assert panel.package_rows.value == 4096
+    panel.all_records.value = True
+    assert panel.package_rows.value == 4096
+    panel.check.click()
+    panel.approve.click()
+    panel.package_rows.value = 16384
+    panel.create.click()
+    rid = panel.run_id.value
+    assert rid
+    panel.package_rows.value = 4096
+    opts = panel.service._store.load_run(rid)["options"]
+    assert opts["package_rows"] == 16384 and opts["mongo_write_rows"] == 4096

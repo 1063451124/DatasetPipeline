@@ -127,6 +127,10 @@ class State:
             raise ValueError("Wrong recovery request")
         return self._change(owner_id=owner, verify_pending=bool(self.counts.pending_rows))
 
+    @property
+    def pending_exceeds_budget(self):
+        return bool(self.counts.pending_rows) and self.counts.rows_extracted > self.end_record
+
     def remaining(self):
         if (
             self.status != Status.RUNNING
@@ -210,7 +214,11 @@ class State:
 
     def boundary(self, revision, owner, *, published, eof=False):
         self._check(revision, owner)
-        if self.status != Status.RUNNING or self.counts.pending_rows or not published:
+        if self.status != Status.RUNNING or not published:
+            return self
+        if self.pending_exceeds_budget:
+            return self._stop(Status.PAUSED, "PENDING_BUDGET", verify_pending=True)
+        if self.counts.pending_rows:
             return self
         if self.max_rejected is not None and self.counts.rejected > self.max_rejected:
             return self._stop(Status.FAILED, "REJECT_LIMIT")

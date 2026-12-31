@@ -120,3 +120,20 @@ def test_new_risks_captured_and_invalid_threshold_rejected(tmp_path):
     for bad_threshold in (-0.1, 1.5, True, False, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="null_rate_threshold"):
             diff_probe_reports(old_path, new_path, null_rate_threshold=bad_threshold)  # type: ignore[arg-type]
+
+
+def test_one_new_null_always_explains_breaking_exit(tmp_path, capsys):
+    rows = "".join(f"{i},x\n" for i in range(99))
+    old = _probe_csv(tmp_path, "old", "id,v\n" + rows + "99,x\n")
+    new = _probe_csv(tmp_path, "new", "id,v\n" + rows + "99,\n")
+    assert main([str(old), str(new), "--fail-on-breaking", "--json"]) == 2
+    change, = json.loads(capsys.readouterr().out)["null_rate_shifts"]
+    assert change == dict(column="v", old_null_rate=0, new_null_rate=0.01,
+                          delta=0.01, became_nullable=True)
+
+
+def test_empty_batch_does_not_establish_nullability(tmp_path):
+    empty = _probe_csv(tmp_path, "empty", "id,v\n")
+    populated = _probe_csv(tmp_path, "populated", "id,v\n1,\n2,x\n")
+    for left, right in [(empty, populated), (populated, empty)]:
+        assert diff_probe_reports(left, right)["null_rate_shifts"] == []

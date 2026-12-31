@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shlex
 import sys
 import zipfile
 
@@ -47,7 +48,7 @@ def collect_package_files(
 
     collected: dict[str, bytes] = {}
     for pkg in packages:
-        if not isinstance(pkg, str) or not pkg.strip() or "/" in pkg or "\\" in pkg or pkg.startswith("."):
+        if not isinstance(pkg, str) or not pkg.isidentifier() or pkg in _EXCLUDED_SEGMENTS:
             raise ValueError(f"Invalid package name: {pkg!r}")
         pkg_dir = root / pkg
         if not pkg_dir.is_dir():
@@ -96,108 +97,29 @@ def _render_bash_script(
     default_dest: str,
     default_python: str,
 ) -> str:
-    pkg_list_json = json.dumps(list(packages))
-    header = f"""#!/usr/bin/env bash
+    for default in (default_dest, default_python):
+        if not default or any(char in default for char in ("\0", "\n", "\r")):
+            raise ValueError("Invalid deployment default")
+    runtime = _read_utf8_lf(Path(__file__).with_name("_deploy_runtime.py")).decode("utf-8")
+    return f"""#!/usr/bin/env bash
 set -euo pipefail
 
-DEST="${{DEPLOY_DEST:-${{PROBE_DEST:-{default_dest}}}}}"
-PY="${{DEPLOY_PYTHON:-${{PROBE_PYTHON:-{default_python}}}}}"
+DEFAULT_DEST={shlex.quote(default_dest)}
+DEFAULT_PY={shlex.quote(default_python)}
+DEST="${{DEPLOY_DEST:-${{PROBE_DEST:-$DEFAULT_DEST}}}}"
+PY="${{DEPLOY_PYTHON:-${{PROBE_PYTHON:-$DEFAULT_PY}}}}"
 EXPECTED_SHA256="{sha256_hex}"
-MANAGED_PACKAGES_JSON='{pkg_list_json}'
+MANAGED_PACKAGES_JSON={shlex.quote(json.dumps(list(packages)))}
 
-PYTHONDONTWRITEBYTECODE=1 "$PY" -B - "$0" "$DEST" "$EXPECTED_SHA256" "$MANAGED_PACKAGES_JSON" <<'__UNPACK_PY__'
-import base64
-import hashlib
-import io
-import json
-from pathlib import Path
-import shutil
-import sys
-import zipfile
-
-script_path = Path(sys.argv[1])
-dest_root = Path(sys.argv[2]).expanduser().resolve()
-expected_sha256 = sys.argv[3]
-managed_packages = json.loads(sys.argv[4])
-
-marker = b"\\n__PAYLOAD_BELOW__\\n"
-raw_script = script_path.read_bytes().replace(b"\\r\\n", b"\\n")
-idx = raw_script.find(marker)
-if idx < 0:
-    sys.stderr.write("ERROR: __PAYLOAD_BELOW__ marker not found\\n")
-    raise SystemExit(2)
-
-payload_b64 = b"".join(raw_script[idx + len(marker):].split())
-try:
-    zip_bytes = base64.b64decode(payload_b64, validate=True)
-except Exception as exc:
-    sys.stderr.write(f"ERROR: invalid base64 payload: {{exc}}\\n")
-    raise SystemExit(3)
-
-actual_sha256 = hashlib.sha256(zip_bytes).hexdigest()
-if actual_sha256 != expected_sha256:
-    sys.stderr.write(
-        f"ERROR: payload SHA-256 mismatch: expected {{expected_sha256}}, got {{actual_sha256}}\\n"
-    )
-    raise SystemExit(4)
-
-with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-    members = zf.infolist()
-    for info in members:
-        rel = Path(info.filename)
-        if rel.is_absolute() or ".." in rel.parts:
-            sys.stderr.write(f"ERROR: unsafe archive member path: {{info.filename}}\\n")
-            raise SystemExit(5)
-        target = (dest_root / rel).resolve()
-        try:
-            target.relative_to(dest_root)
-        except ValueError:
-            sys.stderr.write(f"ERROR: archive path escapes destination: {{info.filename}}\\n")
-            raise SystemExit(5)
-
-    dest_root.mkdir(parents=True, exist_ok=True)
-    for pkg in managed_packages:
-        pkg_dir = dest_root / pkg
-        if pkg_dir.is_dir():
-            for pycache in list(pkg_dir.rglob("__pycache__")):
-                if pycache.is_dir():
-                    shutil.rmtree(pycache)
-            for old_py in list(pkg_dir.rglob("*.py")):
-                if old_py.is_file():
-                    old_py.unlink()
-
-    for info in members:
-        if info.is_dir():
-            continue
-        out_path = dest_root / Path(info.filename)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(zf.read(info))
-__UNPACK_PY__
-
-PYTHONDONTWRITEBYTECODE=1 "$PY" -I -B - "$DEST" "$EXPECTED_SHA256" "$MANAGED_PACKAGES_JSON" <<'__VERIFY_PY__'
-import importlib
-import json
-import sys
-
-dest_root = sys.argv[1]
-expected_sha256 = sys.argv[2]
-managed_packages = json.loads(sys.argv[3])
-
-sys.path.insert(0, dest_root)
-versions = {{}}
-for pkg in managed_packages:
-    mod = importlib.import_module(pkg)
-    versions[pkg] = getattr(mod, "__version__", "ok")
-
-print(f"DEPLOY_TARGET={{dest_root}}")
-print(f"DEPLOY_PACKAGES={{json.dumps(versions, sort_keys=True)}}")
-print(f"DEPLOY_OK sha256={{expected_sha256}}")
-__VERIFY_PY__
-
-exit 0
+"$PY" -I -B - "$DEST" "$EXPECTED_SHA256" "$MANAGED_PACKAGES_JSON" <<'__UNPACK_PY__'
+{runtime}
+payload = '''
 __PAYLOAD_BELOW__
+{b64_payload}
+'''
+install(*sys.argv[1:], payload.partition("__PAYLOAD_BELOW__")[2])
+__UNPACK_PY__
 """
-    return header + b64_payload + "\n"
 
 
 def build_deploy_script(

@@ -1490,3 +1490,283 @@ def test_compiled_nested_matches_general_walker_temporal(pg, rule_kwargs, values
                 actual = ("error", exc.code, exc.path)
         assert actual == expected
         assert expected == expected_or_error
+
+
+@pytest.mark.parametrize("pg", [False, True])
+def test_flag_projection_preserves_shared_input_and_member_rules(pg):
+    original = [1, None, 0, 1] * 512
+    convert = transform([
+        field("array<boolean>"),
+        field("array<int32>", path=["raw"]),
+    ], pg=pg)
+    result = convert(row(original))
+    assert result.document["items"] is not original
+    assert all(a is b for a, b in zip(result.document["items"], [True, None, False, True] * 512, strict=True))
+    assert result.source.values["v"] is original
+    assert all(type(x) is int for x in original if x is not None)
+    assert all(type(x) is int for x in result.document["raw"] if x is not None)
+
+    strict = transform([field("array<boolean>", members=[{"path": "$/[]", "nullable": False}])], pg=pg)
+    error = strict(row(original)).error
+    assert (error.code, error.path) == ("NULL", ("items", 1))
+
+
+@pytest.mark.parametrize("invalid", [2, -1, 0.0, 1.0, Decimal("0"), Decimal("1"), {}])
+def test_flag_projection_keeps_exact_invalid_index(invalid):
+    convert = transform([field("array<boolean>")])
+    result = convert(row([True, 0, None, invalid, 1]))
+    assert (result.error.code, result.error.path) == ("INVALID_BOOLEAN", ("items", 3))
+    assert convert(row([0, "true", None, False])).document["items"] == [False, True, None, False]
+
+
+@pytest.mark.parametrize("places", range(9))
+def test_truncation_matches_private_decimal_copy(places):
+    from decimal import ROUND_DOWN, localcontext
+
+    convert = transform([field("float64", truncate_places=places)])
+    quantum = Decimal((0, (1,), -places))
+    with localcontext() as active:
+        active.prec = 3
+        active.clear_flags()
+        reference = active.copy()
+        reference.prec = 320
+        reference.rounding = ROUND_DOWN
+        for value in (-0.0, -0.001, 1.005, "-1.239999999", 1e308, 5e-324, Decimal("9.999999999999999999")):
+            expected = float(reference.quantize(Decimal(str(value)), quantum))
+            actual = convert(row(value)).document["items"]
+            assert actual.hex() == (expected or 0.0).hex()
+        assert not any(active.flags.values())
+
+
+def test_truncation_respects_live_context_after_binding():
+    from decimal import Inexact, Rounded, localcontext
+
+    convert = transform([field("float64", truncate_places=2)])
+    assert convert(row(-1.239)).document["items"] == -1.23
+    for signal in (Rounded, Inexact):
+        with localcontext() as active:
+            active.traps[signal] = True
+            with pytest.raises(signal):
+                convert(row(-1.239))
+    with localcontext() as active:
+        active.Emax = 2
+        assert convert(row(1000)).error.code == "INVALID_FLOAT64"
+    assert convert(row(1000)).document["items"] == 1000.0
+
+
+@pytest.mark.parametrize("storage", ["csv", "parquet_text", "parquet_list"])
+def test_flag_projection_after_source_decoding(tmp_path, storage, monkeypatch):
+    from ingestion import nested
+
+    values = [[1, 0, None] * 64, [0, 1, -1], []]
+    text = [json.dumps(v) for v in values]
+    path = tmp_path / ("input.csv" if storage == "csv" else "input.parquet")
+    if storage == "csv":
+        with path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["v", "n"])
+            writer.writerows((v, "-1.239") for v in text)
+    else:
+        column = text if storage == "parquet_text" else values
+        pq.write_table(pa.table({"v": column, "n": [-1.239] * 3}), path)
+
+    observed = []
+    original = nested._flag_list
+
+    def measure(items):
+        result = original(items)
+        observed.append(result is not None)
+        return result
+
+    monkeypatch.setattr(nested, "_flag_list", measure)
+    convert = transform([
+        field("array<boolean>"),
+        field("float64", source="n", path=["amount"], truncate_places=2),
+    ], pg=False)
+    with SourceReader.open(binding(path, ["v", "n"], 3)) as reader:
+        good, bad, empty = map(convert, reader.read_batch(3))
+    assert observed == [True, False, True]
+    assert good.document["amount"] == -1.23 and empty.document["items"] == []
+    assert good.document["items"][0] is True and good.document["items"][1] is False
+    assert good.document["items"][2] is None
+    assert good.source.values["v"] == (values[0] if storage == "parquet_list" else text[0])
+    assert (bad.error.code, bad.error.path) == ("INVALID_BOOLEAN", ("items", 2))
+
+
+@pytest.mark.parametrize("pg", [False, True])
+def test_compiled_scalar_paths_and_nulls(pg):
+    project = transform(
+        [field("int32", path=["a.b"]), field("string", path=["a", "b"])],
+        pg=pg, nulls=("NA", " 42 "),
+    )
+    result = project(row(" 42 ")).document
+    assert result["a.b"] == 42 and result["a"]["b"] == " 42 "
+    assert project(row(" +003 ")).document["a.b"] == 3
+    assert project(row("\u00a0NA ")).document["a"]["b"] is None
+    for invalid in ("１２", "1.1", 2**31, True):
+        err = project(row(invalid)).error
+        assert (err.code, err.path) == ("INVALID_INT32", ("a.b",))
+
+
+def test_insert_encoding_reuse_is_bounded_and_preserves_python_values():
+    from bson import BSON, Int64
+    from ingestion.targets.bson_values import EncodedResult, Projection
+
+    rules = dict(id_rule={"type": "string"}, fields=[field("array<int64>")], derived=[])
+    project = transform(rules["fields"], pg=False)
+    writer = Projection(rules, True, for_insert=True)
+    large = row(list(range(1024)))
+    prepared, size = writer.prepare(project(large), 65536)
+    assert isinstance(prepared, EncodedResult)
+    assert prepared.wire.raw == BSON.encode(prepared.document)
+    assert size == len(prepared.wire.raw)
+    assert type(prepared.document["items"][0]) is Int64
+    assert writer.prepare(project(large), size - 1)[0].error.code == "BSON_SIZE"
+    assert not isinstance(Projection(rules, True).prepare(project(large), size)[0], EncodedResult)
+    small = project(row([1]))
+    small.document["text"] = "a" * 8192
+    assert writer.prepare(small, 65536)[0] is small
+
+
+@pytest.mark.parametrize("pg", [False, True])
+@pytest.mark.parametrize("kind", ["object", "json", "array<object>", "array<json>"])
+def test_compiled_json_nulls_do_not_fall_back(kind, pg):
+    from ingestion.nested import compile_nested, Fallback
+    from ingestion.transform import _primitive
+
+    doc = {"a": None, "b": [None, {"c": None}, 1]}
+    value = [doc, None] if kind.startswith("array<") else doc
+    convert = compile_nested(field(kind, nullable=False), pg, _primitive)
+    assert convert(value) == value  # call directly so a Fallback would fail this test
+    with pytest.raises(Fallback):
+        convert(None)
+    with pytest.raises(Fallback):
+        convert([{"bad": float("nan")}] if isinstance(value, list) else {"bad": float("nan")})
+
+
+def test_flag_list_declines_text_before_scanning_and_keeps_strict_types():
+    from ingestion.nested import _flag_list
+    from ingestion.transform import _boolean
+
+    class NoScan(list):
+        def __iter__(self):
+            raise AssertionError("ineligible first element should short-circuit")
+
+    assert _flag_list(NoScan(["true", "false"] * 2048)) is None
+    assert _flag_list([0, 1, None]) == [False, True, None]
+    assert _flag_list([True, 1.0]) is None
+    for invalid in (None, 1.0, Decimal("1"), 2):
+        with pytest.raises(ValueError):
+            _boolean(invalid)
+    assert _boolean(0) is False and _boolean(1) is True
+
+
+@pytest.mark.parametrize("kind", ["object", "array<object>", "array<int32>"])
+def test_wire_reuse_nested_paths_and_error_preview(kind):
+    from bson import BSON
+    from ingestion.models import KeyPreview, Result
+    from ingestion.targets.bson_values import EncodedResult, Projection
+
+    values = {
+        "object": {str(i): "z" * 64 for i in range(128)},
+        "array<object>": [{"name": "x" * 48} for _ in range(128)],
+        "array<int32>": list(range(1024)),
+    }
+    rules = dict(id_rule={"type": "string"}, fields=[field(kind, path=["p", "a.b"])], derived=[])
+    writer = Projection(rules, True, for_insert=True)
+    preview = KeyPreview("C", "C", "sample")
+    doc = {"_id": "sample", "p": {"a.b": values[kind]}, "ts": datetime.now(timezone.utc).replace(microsecond=0)}
+    result = Result(row("C"), doc, key_preview=preview)
+    encoded, size = writer.prepare(result, 65536)
+    assert isinstance(encoded, EncodedResult) and encoded.wire.raw == BSON.encode(doc)
+    assert encoded.key_preview is preview and encoded.wire["ts"] == doc["ts"]
+    too_big, _ = writer.prepare(result, size - 1)
+    assert too_big.error.code == "BSON_SIZE" and too_big.key_preview is preview
+    bad = Result(result.source, dict(doc, invalid=2**80), key_preview=preview)
+    failed, _ = writer.prepare(bad, 65536)
+    assert failed.error.code == "BSON_ENCODING" and failed.key_preview is preview
+
+
+@pytest.mark.parametrize("fmt", ["csv", "parquet"])
+@pytest.mark.parametrize("stage", ["transform", "prepare"])
+def test_rejected_payload_budget_and_frozen_replay(tmp_path, fmt, stage):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ingestion.targets.bson_values import Projection
+    from ingestion.targets.mongo_write import OrderedWriter
+    from ingestion.windows import WindowBuilder
+
+    n = 17
+    path = tmp_path / f"invalid.{fmt}"
+    text = "x" * 4096
+    if fmt == "csv":
+        path.write_text("v\n" + (text + "\n") * n)
+    else:
+        pq.write_table(pa.table({"v": [text] * n}), path, row_group_size=3)
+    part = binding(path, ["v"], n)
+    fields = [field("int32" if stage == "transform" else "string")]
+    key = dict(mode="generated", type="string")
+    transform_row = transform(fields, key, pg=False, run_id="0" * 32)
+    projection = Projection(dict(id_rule=key, fields=fields, derived=[]), modern=True)
+    writer = OrderedWriter(
+        None, projection, dict(check_conflicts=True, quarantine_write_errors=True),
+        dict(maxWriteBatchSize=100000, maxMessageSizeBytes=48000000),
+        dict(package_rows=n, max_bytes=16384, max_document_bytes=2048),
+    )
+    control = SimpleNamespace(
+        state=State(Counts(n)).start("run", 0, "w", None), pending=None,
+        stats={"stage_ns": {}}, measure=lambda stage: nullcontext(),
+    )
+    builder = WindowBuilder(control, writer, transform_row, {"on_invalid": "quarantine"})
+    with SourceReader.open(part) as reader:
+        batches = list(builder.windows(reader))
+    assert all(1 <= len(batch.rows) < 4 for batch in batches)
+    results = [r for batch in batches for r in batch.rows]
+    assert [r.source.pos.record_index for r in results] == list(range(1, n + 1))
+    assert all(r.error and r.error.__traceback__ is None for r in results)
+    assert all((r.document is None) == (stage == "transform") for r in results)
+    # Old pending windows counted failed rows as zero bytes. Their range is indivisible.
+    control.pending = dict(start=batches[0].start, end=batches[-1].end, rows=n, plan="frozen")
+    with SourceReader.open(part) as reader:
+        replay, = builder.windows(reader)
+    replay.verify(control.pending, "frozen")
+    assert [r.error.code for r in replay.rows] == [r.error.code for r in results]
+
+
+@pytest.mark.parametrize("pg", [False, True])
+def test_later_function_cannot_change_projected_struct_members(pg):
+    def normalize(objects):
+        objects[0]["n"] = 123
+        return "ok"
+
+    derived = dict(function="normalize", inputs=["v"], path=["status"], type="string", nullable=False)
+    project = transform(
+        [field("array<object>")],
+        {"mode": "source", "source": "id", "type": "string"},
+        derived=[derived], funcs={"normalize": normalize}, pg=pg,
+    )
+    result = project(row([{"n": 1, "optional": None}], id="row"))
+    assert result.document["status"] == "ok"
+    assert result.document["items"] == [{"n": 1, "optional": None}]
+
+
+@pytest.mark.parametrize("pg", [False, True])
+@pytest.mark.parametrize("kind", ["map", "object", "json"])
+def test_compiled_object_member_policies_and_error_paths(pg, kind):
+    rule = field(kind, members=[
+        {"path": "$/count", "type": "int32", "missing": "error"},
+        {"path": "$/absent", "type": "string", "missing": "null", "nullable": True},
+        {"path": "$/ignored", "type": "string", "missing": "omit"},
+    ])
+    project = transform([rule], pg=pg)
+    item = {"count": "2", "描述": [None, 4.5, "ok"]}
+    assert project(row(item)).document["items"] == {"count": 2, "描述": item["描述"], "absent": None}
+    assert item == {"count": "2", "描述": [None, 4.5, "ok"]}
+    missing = project(row({})).error
+    assert (missing.code, missing.path) == ("MISSING", ("items", "count"))
+    invalid = [("NON_FINITE", float("nan")), ("INVALID_UNICODE", "\udc00")]
+    invalid.append(("NUL", "x\0y") if pg else ("INTEGER_OVERFLOW", 2**63))
+    for code, value in invalid:
+        bad = project(row({"count": 1, "nested": [None, value]})).error
+        assert (bad.code, bad.path) == (code, ("items", "nested", 1))

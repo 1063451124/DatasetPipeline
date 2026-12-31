@@ -316,3 +316,36 @@ def test_invalid_arguments_raise_expected_errors(tmp_path):
 
     with pytest.raises(ValueError, match="Invalid stage"):
         summarize_run_dir(run_dir, stage="unknown")
+
+
+def test_projection_and_sample_io_bounded_by_selected_groups(tmp_path, monkeypatch):
+    import ingestion.diagnose as diag
+
+    def row(i):
+        return _make_reject_row(partition_id="A" if i < 20 else "B", record_index=i + 1,
+                                document_id=i, reason_code="INVALID", stage="write", source_column="c",
+                                path_json="[]", reason="bad", raw_excerpt="x" * 1200)
+
+    table = pa.Table.from_pylist([row(i) for i in range(100)], schema=outcome_schema("rejects", True))
+    pq.write_table(table, tmp_path / "rejects.parquet", row_group_size=10)
+    _write_skipped(tmp_path, [dict(partition_id="B", record_index=1, reason_code="DUPLICATE_UNCHECKED",
+                                   document_id="1")])
+    scans, calls = [], []
+    batches, sanitize = pq.ParquetFile.iter_batches, diag.sanitize_text
+
+    def watch(pf, **kwargs):
+        scans.append(kwargs)
+        yield from batches(pf, **kwargs)
+
+    def trace(value, *args, **kwargs):
+        calls.append(value)
+        return sanitize(value, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", watch)
+    monkeypatch.setattr(diag, "sanitize_text", trace)
+    result = summarize_run_dir(tmp_path, partition_id="B", sample_limit=1)
+    assert result["rejected_total"] == 80 and result["unchecked_skipped"] == 1
+    assert result["samples"][0]["document_id"] == 20
+    assert all(s.get("columns") and "anchor_json" not in s["columns"] for s in scans)
+    assert [s["row_groups"] for s in scans if "raw_excerpt" in s["columns"]] == [[2]]
+    assert calls.count("INVALID") <= 2

@@ -8,6 +8,9 @@ from .state import Counts, State, ACTIVE
 from .models import Status
 
 
+_UNCHANGED = object()
+
+
 class RunControl:
     def __init__(self, store, run_id):
         self.store = store
@@ -98,21 +101,42 @@ class RunControl:
             totals = self.stats.setdefault("stage_ns", {})
             totals[stage] = totals.get(stage, 0) + elapsed
 
-    def save(self, new, phase):
-        # Each control write reports through the preceding commit, never write just for timing.
-        with self.measure("control"):
-            self._save(new, phase)
+    def admit(self, window, digest):
+        state = self.state
+        new = state.admit(state.revision, state.owner_id, len(window.rows))
+        self.save(new, "write", pending=window.pending(digest))
 
-    def _save(self, new, phase):
+    def settle(self, new, end, examples, unchecked):
+        # A failed CAS must leave the last durable cursor and pending range intact.
+        cursor = self.cursor.copy()
+        for key in ("cookie", "runtime", "physical_line", "stream_record", "row_group", "row_in_group"):
+            cursor.pop(key, None)
+        cursor.update(end)
+        stats = dict(self.stats, examples=examples)
+        if unchecked:
+            stats["unchecked_skipped"] = unchecked
+        self.save(new, "settled", cursor=cursor, stats=stats, pending=None)
+
+    def save(self, new, phase, *, cursor=None, stats=None, pending=_UNCHANGED):
+        # Stage the full snapshot. Install it only after commit or verified readback.
+        with self.measure("control"):
+            self._save(
+                new, phase,
+                self.cursor.copy() if cursor is None else cursor,
+                self.stats.copy() if stats is None else stats,
+                self.pending if pending is _UNCHANGED else pending,
+            )
+
+    def _save(self, new, phase, cursor, stats, pending):
         counts = new.counts
-        self.cursor.update(
+        cursor.update(
             request_id=new.request_id,
             budget=new.budget,
             end_record=new.end_record,
             part=new.completed_parts,
             settled=counts.read,
         )
-        self.stats.update(
+        stats.update(
             phase=phase,
             read=counts.read,
             inserted=counts.inserted,
@@ -131,9 +155,9 @@ class RunControl:
             status=new.status,
             reason_code=new.reason,
             owner_id=new.owner_id,
-            cursor_and_schema_json=self.cursor,
-            pending_json=self.pending,
-            stats_and_error_json=self.stats,
+            cursor_and_schema_json=cursor,
+            pending_json=pending,
+            stats_and_error_json=stats,
             finished_at=datetime.now(timezone.utc) if new.status == Status.COMPLETED else None,
         )
         while True:
@@ -149,9 +173,11 @@ class RunControl:
             except Exception:
                 record = self.store.load_run(self.run_id)
                 if (
-                    record["cursor"] == self.cursor
-                    and record["pending"] == self.pending
-                    and record["stats"] == self.stats
+                    record["summary"].revision > self.state.revision
+                    and record["summary"].reason_code == new.reason
+                    and record["cursor"] == cursor
+                    and record["pending"] == pending
+                    and record["stats"] == stats
                     and record["owner"] == new.owner_id
                     and record["summary"].status == new.status
                 ):
@@ -170,6 +196,7 @@ class RunControl:
                 elif new.status == Status.PAUSED:
                     new = replace(new, reason="USER")
                     changes["reason_code"] = "USER"
+        self.cursor, self.stats, self.pending = cursor, stats, pending
         self.state = replace(new, revision=revision)
 
 

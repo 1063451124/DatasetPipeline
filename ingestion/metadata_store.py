@@ -6,9 +6,10 @@ import time
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import local
 from uuid import uuid4
 
-from .models import Page, Plan, RunSummary, Status, Target, canonical, digest, sanitize_text
+from .models import DEFAULT_PACKAGE_ROWS, Page, Plan, RunSummary, Status, Target, canonical, digest, sanitize_text
 
 DDL = """
 CREATE TABLE IF NOT EXISTS metadata.ingestion_plans (
@@ -112,6 +113,7 @@ class MetadataStore:
 
         self.pg = control.mode == "postgres"
         self.control = control
+        self._worker = local()
         if not self.pg:
             Path(control.value).parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -153,6 +155,48 @@ class MetadataStore:
             raise RuntimeError(f"Catalog {method} failed ({type(exc).__name__})") from None
 
     @contextmanager
+    def worker_scope(self):
+        """Reuse only an empty DuckDB host on the executing thread."""
+        if self.pg or getattr(self._worker, "active", False):
+            yield
+            return
+        self._worker.active = True
+        self._worker.host = None
+        try:
+            yield
+        finally:
+            self._worker.active = False
+            self._close_host()
+
+    def _close_host(self):
+        host = self._worker.host
+        self._worker.host = None
+        if host is not None:
+            host.close()
+
+    @contextmanager
+    def _memory_session(self):
+        import duckdb
+
+        # Small metadata statements do not benefit from a thread pool.
+        if not getattr(self._worker, "active", False):
+            with duckdb.connect(":memory:", config={"threads": 1}) as con:
+                yield con
+            return
+
+        if self._worker.host is None:
+            self._worker.host = duckdb.connect(":memory:", config={"threads": 1})
+        try:
+            with self._worker.host.cursor() as con:
+                yield con
+                con.execute("USE memory")
+                con.execute("DETACH catalog_db")
+        except BaseException:
+            # Never keep an attachment or failed transaction past the file lock.
+            self._close_host()
+            raise
+
+    @contextmanager
     def _session(self, write=False):
         if self.pg:
             import psycopg
@@ -179,7 +223,7 @@ class MetadataStore:
 
         path = self.control.value.replace("'", "''")
         mode = "" if write else " (READ_ONLY)"
-        with self._lock(), duckdb.connect(":memory:") as con:
+        with self._lock(), self._memory_session() as con:
             for attempt in range(10):
                 try:
                     con.execute(f"ATTACH '{path}' AS catalog_db{mode}")
@@ -251,16 +295,24 @@ class MetadataStore:
         parent_run_id=None,
         selection=None,
     ):
-        parts = self.get_plan(plan_id).payload["source_binding"]["partitions"]
+        plan = self.get_plan(plan_id).payload
+        parts = plan["source_binding"]["partitions"]
         options = {} if options is None else dict(options)
         if not isinstance(request_id, str) or not request_id.strip():
             raise ValueError("Missing create request ID")
-        if options.keys() - {"package_rows", "max_bytes", "workers", "max_rejected", "max_document_bytes"}:
+        if options.keys() - {
+            "package_rows", "mongo_write_rows", "max_bytes", "workers", "max_rejected", "max_document_bytes"
+        }:
             raise ValueError("Unknown run option")
         for name, value in options.items():
             if type(value) is not int or value < (0 if name == "max_rejected" else 1):
                 raise ValueError("Invalid run option")
-        options.setdefault("package_rows", 4096)
+        options.setdefault("package_rows", DEFAULT_PACKAGE_ROWS)
+        if "mongo_write_rows" in options:
+            if plan["target_identity"]["backend"] != "mongodb":
+                raise ValueError("mongo_write_rows requires a MongoDB target")
+            if options["mongo_write_rows"] > options["package_rows"]:
+                raise ValueError("mongo_write_rows exceeds package_rows")
         options.setdefault("max_bytes", 32 << 20)
         options.setdefault("max_document_bytes", 8 << 20)
         if options["max_document_bytes"] > options["max_bytes"] or (
@@ -327,6 +379,7 @@ class MetadataStore:
             stats.get("retry_at"),
             row[11],
             tuple(sorted(stats.get("stage_ns", {}).items())),
+            pending_rows=_decode(row[7], self.pg).get("rows", 0) if row[7] is not None else 0,
         )
 
     def get_run(self, run_id):

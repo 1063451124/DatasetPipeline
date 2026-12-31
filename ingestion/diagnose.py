@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import json
 from pathlib import Path
 import sys
@@ -32,6 +32,74 @@ def _sanitize_doc_id(value: Any) -> int | str | None:
     if value is None or type(value) is int:
         return value
     return sanitize_text(value)
+
+
+_DIMENSIONS = {
+    "partition_id": "<unknown>",
+    "stage": "<unknown>",
+    "reason_code": "<unknown>",
+    "source_column": "<row>",
+    "path_json": "[]",
+}
+_SAMPLE_FIELDS = ["record_index", "document_id", "reason", "raw_excerpt"]
+
+
+def _sample_values(file, selected):
+    """Read only groups containing a selected row, in source order."""
+    offset = 0
+    for group in range(file.num_row_groups):
+        if not selected:
+            break
+        stop = offset + file.metadata.row_group(group).num_rows
+        if selected[0][0] < stop:
+            start = offset
+            for batch in file.iter_batches(row_groups=[group], columns=_SAMPLE_FIELDS,
+                                           batch_size=_BATCH_SIZE):
+                while selected and selected[0][0] < start + len(batch):
+                    pos, keys = selected.popleft()
+                    row = batch.slice(pos - start, 1).to_pylist()[0]
+                    yield {
+                        **keys,
+                        "record_index": row["record_index"],
+                        "document_id": _sanitize_doc_id(row["document_id"]),
+                        "reason": sanitize_text(row["reason"]),
+                        "raw_excerpt": sanitize_text(row["raw_excerpt"], max_len=_EXCERPT_LIMIT),
+                    }
+                start += len(batch)
+                if not selected or selected[0][0] >= stop:
+                    break
+        offset = stop
+
+
+def _aggregate(file, counters, partition_id, stage=None, sample_limit=0):
+    """Count a narrow projection. Sanitize distinct keys before merging counts."""
+    selected = deque()
+    offset = total = unchecked = 0
+    for batch in file.iter_batches(columns=list(counters), batch_size=_BATCH_SIZE):
+        data = batch.to_pydict()
+        matched = [
+            i for i in range(len(batch))
+            if (partition_id is None or data["partition_id"][i] == partition_id)
+            and (stage is None or data["stage"][i] == stage)
+        ]
+        total += len(matched)
+        for name, counter in counters.items():
+            values = data[name]
+            counts = Counter(values[i] for i in matched)
+            if name == "reason_code":
+                unchecked += counts["DUPLICATE_UNCHECKED"]
+            for key, count in counts.items():
+                label = _DIMENSIONS[name] if key is None else sanitize_text(key)
+                counter[label] += count
+        for i in matched[:sample_limit - len(selected)]:
+            keys = {}
+            for name, values in data.items():
+                value = values[i]
+                missing = None if name == "source_column" else _DIMENSIONS[name]
+                keys[name] = missing if value is None else sanitize_text(value)
+            selected.append((offset + i, keys))
+        offset += len(batch)
+    return total, unchecked, list(_sample_values(file, selected))
 
 
 def summarize_run_dir(
@@ -71,73 +139,24 @@ def summarize_run_dir(
             selected_total = int(sel_file.metadata.num_rows)
 
     rejected_total = 0
-    by_stage: Counter[str] = Counter()
-    by_reason_code: Counter[str] = Counter()
-    by_source_column: Counter[str] = Counter()
-    by_path: Counter[str] = Counter()
-    by_partition: Counter[str] = Counter()
-    samples: list[dict[str, Any]] = []
-
+    counters = {name: Counter() for name in _DIMENSIONS}
+    samples = []
     if files_present["rejects"]:
         import pyarrow.parquet as pq
 
-        with pq.ParquetFile(rejects_path) as rej_file:
-            for batch in rej_file.iter_batches(batch_size=_BATCH_SIZE):
-                for row in batch.to_pylist():
-                    row_part = row.get("partition_id")
-                    row_stage = row.get("stage")
-                    if partition_id is not None and row_part != partition_id:
-                        continue
-                    if stage is not None and row_stage != stage:
-                        continue
-                    rejected_total += 1
-                    stage_key = sanitize_text(row_stage) if row_stage is not None else "<unknown>"
-                    reason_key = sanitize_text(row.get("reason_code")) if row.get("reason_code") is not None else "<unknown>"
-                    raw_col = row.get("source_column")
-                    col_key = "<row>" if raw_col is None else sanitize_text(raw_col)
-                    raw_path = row.get("path_json")
-                    path_key = "[]" if raw_path is None else sanitize_text(raw_path)
-                    part_key = sanitize_text(row_part) if row_part is not None else "<unknown>"
+        with pq.ParquetFile(rejects_path) as file:
+            rejected_total, _, samples = _aggregate(file, counters, partition_id, stage, sample_limit)
 
-                    by_stage[stage_key] += 1
-                    by_reason_code[reason_key] += 1
-                    by_source_column[col_key] += 1
-                    by_path[path_key] += 1
-                    by_partition[part_key] += 1
-
-                    if len(samples) < sample_limit:
-                        samples.append(
-                            {
-                                "partition_id": part_key,
-                                "record_index": row.get("record_index"),
-                                "document_id": _sanitize_doc_id(row.get("document_id")),
-                                "stage": stage_key,
-                                "reason_code": reason_key,
-                                "source_column": None if raw_col is None else sanitize_text(raw_col),
-                                "path_json": path_key,
-                                "reason": sanitize_text(row.get("reason")),
-                                "raw_excerpt": sanitize_text(row.get("raw_excerpt"), max_len=_EXCERPT_LIMIT),
-                            }
-                        )
-
-    skipped_total = 0
-    skipped_by_reason_code: Counter[str] = Counter()
-    unchecked_skipped = 0
-
+    skipped_total = unchecked_skipped = 0
+    skipped_by_reason_code = Counter()
     if files_present["skipped"] and stage is None:
         import pyarrow.parquet as pq
 
-        with pq.ParquetFile(skipped_path) as skip_file:
-            for batch in skip_file.iter_batches(batch_size=_BATCH_SIZE):
-                for row in batch.to_pylist():
-                    if partition_id is not None and row.get("partition_id") != partition_id:
-                        continue
-                    skipped_total += 1
-                    code = row.get("reason_code")
-                    code_key = sanitize_text(code) if code is not None else "<unknown>"
-                    skipped_by_reason_code[code_key] += 1
-                    if code == "DUPLICATE_UNCHECKED":
-                        unchecked_skipped += 1
+        skipped = {"reason_code": skipped_by_reason_code}
+        if partition_id is not None:
+            skipped["partition_id"] = Counter()
+        with pq.ParquetFile(skipped_path) as file:
+            skipped_total, unchecked_skipped, _ = _aggregate(file, skipped, partition_id)
 
     return {
         "run_dir": sanitize_text(str(root.resolve())),
@@ -149,11 +168,11 @@ def summarize_run_dir(
             "stage": stage,
         },
         "rejected_total": rejected_total,
-        "by_stage": _top_counts(by_stage),
-        "by_reason_code": _top_counts(by_reason_code, top_k),
-        "by_source_column": _top_counts(by_source_column, top_k),
-        "by_path": _top_counts(by_path, top_k),
-        "by_partition": _top_counts(by_partition, top_k),
+        "by_stage": _top_counts(counters["stage"]),
+        "by_reason_code": _top_counts(counters["reason_code"], top_k),
+        "by_source_column": _top_counts(counters["source_column"], top_k),
+        "by_path": _top_counts(counters["path_json"], top_k),
+        "by_partition": _top_counts(counters["partition_id"], top_k),
         "samples": samples,
         "skipped_total": skipped_total,
         "skipped_by_reason_code": _top_counts(skipped_by_reason_code),

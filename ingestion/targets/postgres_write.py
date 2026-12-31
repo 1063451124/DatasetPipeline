@@ -2,13 +2,14 @@
 
 from ..models import Outcome
 from ..temporal import Interval
+from .recovery import RecoverableWriter
 
 
 def quote(name):
     return '"' + name.replace('"', '""') + '"'
 
 
-class PostgresWriter:
+class PostgresWriter(RecoverableWriter):
     def __init__(self, conn, target, projection, policies, options, validate=None, *, read_only=False):
         self.conn = conn
         self.target = quote(target.schema) + "." + quote(target.name)
@@ -76,26 +77,11 @@ class PostgresWriter:
                 doc[name] = [None if x is None else Interval(*(int(n) for n in x)) for x in doc[name]]
         return doc
 
-    def _duplicate(self, row, actual, recovery=False):
-        if self.compare or recovery:
-            if not self.projection.differences(row.document, actual):
-                return Outcome(row, "skipped", "RECOVERED_EQUAL" if recovery else "DUPLICATE_EQUAL")
-            if self.compare:
-                return Outcome(row, "conflict", "DUPLICATE_CONFLICT")
-        return Outcome(row, "skipped", "DUPLICATE_UNCHECKED")
-
     def write_batch(self, rows, done, *, recover=False):
         if self.read_only:
             raise RuntimeError("Read-only writer")
         try:
-            todo = [i for i in range(len(rows)) if i not in done]
-            if recover and todo:
-                found = self.lookup(rows[i].document["_id"] for i in todo)
-                for i in todo:
-                    actual = found.get(rows[i].document["_id"])
-                    if actual is not None:
-                        done[i] = self._duplicate(rows[i], actual, True)
-                todo = [i for i in todo if i not in done]
+            todo = self.candidates(rows, done, recover=recover)
             if not todo:
                 return len(rows), None
             inserted = set()
