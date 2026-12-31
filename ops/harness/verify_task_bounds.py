@@ -56,7 +56,7 @@ LAZY_GUARDED_MODULES = (
     "ingestion/repair.py",
     "ingestion/run_control.py",
     "ingestion/dispatch.py",
-    "ingestion/ _worker.py".replace(" ", ""),
+    "ingestion/_worker.py",
     "ingestion/diagnose.py",
     "ingestion/plan_lint.py",
     "schema_probe/__init__.py",

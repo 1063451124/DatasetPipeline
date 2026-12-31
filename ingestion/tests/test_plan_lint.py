@@ -183,7 +183,7 @@ def test_risk_warnings_ddl_actions_and_strict_warnings_exit_code(tmp_path):
             {"op": "widen", "column": {"name": "v"}},
             {"op": "index", "index": {"name": "idx_v"}},
         ],
-        functions={"source": "def compute(x):\n    return x\n", "sha256": "a" * 64},
+        functions={"source": "def compute(x):\n    return x\n", "sha256": digest("def compute(x):\n    return x\n")},
     )
     exported_path = _export_real_plan(tmp_path, "risky_plan.json", payload)
 
@@ -223,3 +223,31 @@ def test_missing_and_invalid_json_inputs_raise_errors(tmp_path):
         env=env,
         check=True,
     )
+
+
+@pytest.mark.parametrize("mutation", ["missing", "null", "binding", "inner", "inner_type", "missing_functions"])
+def test_envelope_integrity_even_with_recomputed_outer_digest(tmp_path, mutation, capsys):
+    text = "raise RuntimeError('offline lint must not execute source')"
+    payload = _sample_payload(functions={"source": text, "sha256": digest(text)})
+    path = _export_real_plan(tmp_path, "plan.json", payload)
+    envelope = json.loads(path.read_text())
+    assert inspect_exported_plan(envelope)["valid"]
+    if mutation == "missing":
+        del envelope["plan_digest"]
+    elif mutation == "null":
+        envelope["plan_digest"] = None
+    elif mutation == "binding":
+        envelope["observation_id"] = "other-observation"
+    else:
+        inner = envelope["plan_json"]
+        if mutation == "missing_functions":
+            inner["id_rule"] = {"mode": "python", "function": "f", "inputs": ["id"]}
+            inner.pop("functions")
+        else:
+            inner["functions"]["source"] = "changed" if mutation == "inner" else 42
+        envelope["plan_digest"] = digest(canonical(inner))
+    path.write_text(json.dumps(envelope))
+    assert main([str(path), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert not report["valid"] and report["errors"]
+    assert text not in str(report)
